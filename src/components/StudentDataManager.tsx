@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -23,6 +24,7 @@ import {
   Trash2,
   User,
   Users,
+  UserX,
   X,
   Zap,
 } from 'lucide-react';
@@ -58,6 +60,8 @@ interface StudentDataManagerProps {
   onAddStudent: (record: StudentRecord) => void;
   onUpdateStudent: (originalNo: string, updated: StudentRecord) => void;
   onDeleteStudent: (no: string) => void;
+  onDeleteStudents: (nos: string[]) => void;
+  onDeleteAllStudents: () => void;
   onResetStudents: () => void;
   onImportCsv: (ev: React.ChangeEvent<HTMLInputElement>) => void;
   onInspectStudentCard: (student: StudentRecord) => void;
@@ -71,7 +75,10 @@ type ActiveModal =
   | { type: 'form'; editing?: StudentRecord }
   | { type: 'detail'; student: StudentRecord }
   | { type: 'import' }
-  | { type: 'validate' };
+  | { type: 'validate' }
+  | { type: 'confirmDeleteOne'; student: StudentRecord }
+  | { type: 'deleteIndividual' }
+  | { type: 'confirmDeleteAll' };
 
 const PAGE_SIZE = 10;
 const KNOWN_CLASSES = BASE_CLASSES_LIST;
@@ -135,6 +142,8 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
   onAddStudent,
   onUpdateStudent,
   onDeleteStudent,
+  onDeleteStudents,
+  onDeleteAllStudents,
   onResetStudents,
   onImportCsv,
   onInspectStudentCard,
@@ -150,6 +159,28 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
   const [currentPage, setCurrentPage] = useState(1);
   const [modal, setModal] = useState<ActiveModal>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [indivSearch, setIndivSearch] = useState('');
+  const [indivClassFilter, setIndivClassFilter] = useState('');
+  const [indivSelectedNos, setIndivSelectedNos] = useState<Set<string>>(() => new Set());
+  const [indivConfirmBulk, setIndivConfirmBulk] = useState(false);
+
+  const flashNotice = (msg: string) => {
+    setActionNotice(msg);
+    setTimeout(() => {
+      setActionNotice((cur) => (cur === msg ? null : cur));
+    }, 4500);
+  };
+
+  const openIndividualDeleteModal = () => {
+    setDeleteMenuOpen(false);
+    setIndivSearch('');
+    setIndivClassFilter('');
+    setIndivSelectedNos(new Set());
+    setIndivConfirmBulk(false);
+    setModal({ type: 'deleteIndividual' });
+  };
 
   // Add/Edit Modal Form State
   const [noInput, setNoInput] = useState('');
@@ -227,6 +258,23 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
       return true;
     });
   }, [enrichedRows, filterClass, filterJurusan, filterStatus, searchQuery]);
+
+  const indivFilteredRows = useMemo(() => {
+    const q = indivSearch.trim().toLowerCase();
+    return enrichedRows.filter((item) => {
+      if (indivClassFilter && item.raw.kelas !== indivClassFilter) return false;
+      if (q) {
+        const hit =
+          item.raw.nama.toLowerCase().includes(q) ||
+          item.raw.no.toLowerCase().includes(q) ||
+          item.nisn.toLowerCase().includes(q) ||
+          item.raw.kelas.toLowerCase().includes(q) ||
+          item.raw.ruang.toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [enrichedRows, indivSearch, indivClassFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const safePage = Math.min(currentPage, totalPages);
@@ -532,9 +580,9 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
                 <h2 className="font-display font-bold text-sm text-[#0F172A]">
                   Pencarian &amp; Filter
                 </h2>
-                {csvFeedback && (
+                {(actionNotice || csvFeedback) && (
                   <span className="ml-2 px-2.5 py-0.5 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-[11px] font-medium">
-                    {csvFeedback}
+                    {actionNotice || csvFeedback}
                   </span>
                 )}
               </div>
@@ -633,13 +681,14 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
+                disabled={filteredRows.length === 0}
                 onClick={() =>
                   exportStudentsExcelCsv(
                     filteredRows.map((r) => r.raw),
                     deskLookup,
                   )
                 }
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 Export Excel
@@ -647,8 +696,9 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
 
               <button
                 type="button"
+                disabled={students.length === 0}
                 onClick={onPrintRoster}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0EA5E9] hover:bg-[#0284C7] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0EA5E9] hover:bg-[#0284C7] disabled:opacity-45 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
               >
                 <Printer className="w-3.5 h-3.5" />
                 Cetak Data
@@ -662,6 +712,79 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
                 <Plus className="w-3.5 h-3.5" />
                 Tambah Peserta
               </button>
+
+              {/* Menu Hapus Dropdown: Hapus Perorangan & Hapus Semua */}
+              <div className="relative">
+                <button
+                  type="button"
+                  disabled={students.length === 0}
+                  onClick={() => setDeleteMenuOpen((prev) => !prev)}
+                  aria-expanded={deleteMenuOpen}
+                  aria-haspopup="menu"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] disabled:opacity-45 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                      deleteMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {deleteMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setDeleteMenuOpen(false)}
+                      aria-hidden="true"
+                    />
+                    <div
+                      role="menu"
+                      className="absolute right-0 mt-1.5 w-64 rounded-xl bg-white border border-[#DCE5F2] shadow-xl p-1.5 z-30 space-y-1"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={openIndividualDeleteModal}
+                        className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#FEF2F2] text-left transition-colors"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-[#FEE2E2] text-[#DC2626] flex items-center justify-center shrink-0 mt-0.5">
+                          <UserX className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#0F172A]">Hapus Perorangan</div>
+                          <div className="text-[11px] text-[#64748B] leading-snug">
+                            Cari atau pilih peserta tertentu untuk dihapus
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="border-t border-[#EEF2F7] my-0.5" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setDeleteMenuOpen(false);
+                          setModal({ type: 'confirmDeleteAll' });
+                        }}
+                        className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#FEF2F2] text-left transition-colors"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-[#DC2626] text-white flex items-center justify-center shrink-0 mt-0.5">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#B91C1C]">Hapus Semua</div>
+                          <div className="text-[11px] text-[#64748B] leading-snug">
+                            Kosongkan seluruh {students.length} data peserta ujian
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
           </div>
 
@@ -688,8 +811,40 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
                   <tbody className="divide-y divide-[#EEF2F7]">
                     {pagedRows.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="py-12 text-center text-[#64748B]">
-                          Tidak ada data peserta yang cocok dengan pencarian atau filter.
+                        <td colSpan={8} className="py-12 px-4 text-center text-[#64748B]">
+                          {students.length === 0 ? (
+                            <div className="flex flex-col items-center gap-3">
+                              <p className="font-semibold text-[#334155]">
+                                Seluruh data peserta ujian telah dikosongkan.
+                              </p>
+                              <div className="flex flex-wrap items-center justify-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={openCreateModal}
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-white text-xs font-bold"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  Tambah Peserta Baru
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onResetStudents();
+                                    setCurrentPage(1);
+                                    flashNotice(
+                                      `Data bawaan (${STUDENTS_MASTER.length} peserta) berhasil dipulihkan.`,
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  Kembalikan Data Bawaan ({STUDENTS_MASTER.length})
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            'Tidak ada data peserta yang cocok dengan pencarian atau filter.'
+                          )}
                         </td>
                       </tr>
                     ) : (
@@ -752,10 +907,9 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={students.length <= 1}
-                                  onClick={() => onDeleteStudent(st.no)}
-                                  title="Hapus data peserta"
-                                  className="w-7 h-7 rounded-md bg-[#EF4444] hover:bg-[#DC2626] disabled:opacity-40 text-white flex items-center justify-center shadow-2xs transition-colors"
+                                  onClick={() => setModal({ type: 'confirmDeleteOne', student: st })}
+                                  title="Hapus data peserta ini"
+                                  className="w-7 h-7 rounded-md bg-[#EF4444] hover:bg-[#DC2626] text-white flex items-center justify-center shadow-2xs transition-colors"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -977,11 +1131,12 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
 
                 <button
                   type="button"
+                  disabled={students.length === 0}
                   onClick={() => {
                     const target = filteredRows[0]?.raw ?? students[0];
                     if (target) onInspectStudentCard(target);
                   }}
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#F97316] to-[#EA580C] hover:from-[#EA580C] hover:to-[#C2410C] text-white text-xs font-bold shadow-xs transition-all active:scale-[0.98]"
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#F97316] to-[#EA580C] hover:from-[#EA580C] hover:to-[#C2410C] disabled:opacity-45 text-white text-xs font-bold shadow-xs transition-all active:scale-[0.98]"
                 >
                   <Printer className="w-4 h-4" />
                   Print Kartu Peserta
@@ -1348,14 +1503,24 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EEF2F7]">
-                    <button
-                      type="button"
-                      onClick={() => openEditModal(st)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#1E293B] hover:bg-[#F8FAFC]"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                      Edit Data Peserta
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(st)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#1E293B] hover:bg-[#F8FAFC]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        Edit Data Peserta
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setModal({ type: 'confirmDeleteOne', student: st })}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#FCA5A5] bg-[#FEF2F2] text-xs font-semibold text-[#DC2626] hover:bg-[#FEE2E2]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Hapus
+                      </button>
+                    </div>
 
                     <div className="flex items-center gap-2">
                       <button
@@ -1591,6 +1756,359 @@ export const StudentDataManager: React.FC<StudentDataManagerProps> = ({
                     className="px-4 py-2 rounded-lg bg-[#0F295C] hover:bg-[#091D42] text-white text-xs font-bold"
                   >
                     Tutup
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Modal: Konfirmasi Hapus Perorangan (1 Peserta) */}
+            {modal.type === 'confirmDeleteOne' && (() => {
+              const target = modal.student;
+              return (
+                <div className="p-5 sm:p-6 space-y-4">
+                  <div className="flex items-start justify-between gap-3 border-b border-[#EEF2F7] pb-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center shrink-0">
+                        <UserX className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h3 className="font-display font-bold text-base text-[#0F172A]">
+                          Hapus Data Peserta Ujian?
+                        </h3>
+                        <p className="text-xs text-[#64748B]">
+                          Data peserta ini akan dihapus dari daftar, kartu ujian, stiker meja &amp; absen.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setModal(null)}
+                      className="w-8 h-8 rounded-lg bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#475569] flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs space-y-1">
+                    <div className="font-mono font-bold text-[#991B1B]">
+                      {formatParticipantNo(target.no)} · NISN {deriveStudentNisn(target)}
+                    </div>
+                    <div className="text-sm font-bold text-[#0F172A]">{target.nama}</div>
+                    <div className="text-[#475569]">
+                      Kelas <strong>{target.kelas}</strong> · Ruang{' '}
+                      <strong>{normalizeRoomLabel(target.ruang)}</strong>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#EEF2F7]">
+                    <button
+                      type="button"
+                      onClick={() => setModal(null)}
+                      className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteStudent(target.no);
+                        setModal(null);
+                        flashNotice(`Peserta #${target.no} (${target.nama}) telah dihapus.`);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold shadow-xs"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Ya, Hapus Peserta
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Modal: Menu Hapus Perorangan (Cari & Pilih 1 atau Banyak Peserta) */}
+            {modal.type === 'deleteIndividual' && (() => {
+              const allVisibleSelected =
+                indivFilteredRows.length > 0 &&
+                indivFilteredRows.every((r) => indivSelectedNos.has(r.raw.no));
+              return (
+                <div className="p-5 sm:p-6 space-y-4">
+                  <div className="flex items-start justify-between gap-3 border-b border-[#EEF2F7] pb-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center shrink-0">
+                        <UserX className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h3 className="font-display font-bold text-base text-[#0F172A]">
+                          Hapus Peserta Perorangan
+                        </h3>
+                        <p className="text-xs text-[#64748B]">
+                          Hapus langsung per siswa atau centang beberapa peserta sekaligus.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setModal(null)}
+                      className="w-8 h-8 rounded-lg bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#475569] flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {/* Filter Bar inside Modal */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[200px]">
+                      <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={indivSearch}
+                        onChange={(e) => setIndivSearch(e.target.value)}
+                        placeholder="Cari nama, no. peserta, NISN, atau ruang..."
+                        className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-[#CBD5E1] bg-white text-[#0F172A] focus:outline-none focus:border-[#2563EB]"
+                      />
+                    </div>
+                    <select
+                      value={indivClassFilter}
+                      onChange={(e) => setIndivClassFilter(e.target.value)}
+                      aria-label="Filter kelas pada hapus perorangan"
+                      className="px-3 py-2 text-xs rounded-lg border border-[#CBD5E1] bg-white text-[#0F172A]"
+                    >
+                      <option value="">Semua Kelas ({classOptions.length})</option>
+                      {classOptions.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs text-[#475569]">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={indivFilteredRows.length === 0}
+                        onClick={() => {
+                          setIndivConfirmBulk(false);
+                          setIndivSelectedNos((prev) => {
+                            const next = new Set(prev);
+                            if (allVisibleSelected) {
+                              for (const r of indivFilteredRows) next.delete(r.raw.no);
+                            } else {
+                              for (const r of indivFilteredRows) next.add(r.raw.no);
+                            }
+                            return next;
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded-md border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F1F5F9] disabled:opacity-40 font-semibold text-[#1E293B]"
+                      >
+                        {allVisibleSelected ? 'Batal Pilih Tampil' : 'Pilih Semua Tampil'}
+                      </button>
+                      {indivSelectedNos.size > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIndivSelectedNos(new Set());
+                            setIndivConfirmBulk(false);
+                          }}
+                          className="text-[#2563EB] hover:underline font-medium"
+                        >
+                          Reset Pilihan ({indivSelectedNos.size})
+                        </button>
+                      )}
+                    </div>
+                    <span className="tabular-nums">
+                      Menampilkan {indivFilteredRows.length} dari {students.length} peserta
+                    </span>
+                  </div>
+
+                  {/* Scrollable Student Picker List */}
+                  <div className="max-h-72 overflow-y-auto rounded-xl border border-[#DCE5F2] divide-y divide-[#EEF2F7]">
+                    {indivFilteredRows.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-[#64748B]">
+                        Tidak ada peserta yang sesuai dengan pencarian.
+                      </div>
+                    ) : (
+                      indivFilteredRows.map((item) => {
+                        const st = item.raw;
+                        const checked = indivSelectedNos.has(st.no);
+                        return (
+                          <div
+                            key={st.no}
+                            className={`flex items-center justify-between gap-3 px-3 py-2 text-xs transition-colors ${
+                              checked ? 'bg-[#FEF2F2]' : 'hover:bg-[#F8FAFF]'
+                            }`}
+                          >
+                            <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  setIndivConfirmBulk(false);
+                                  setIndivSelectedNos((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(st.no)) next.delete(st.no);
+                                    else next.add(st.no);
+                                    return next;
+                                  });
+                                }}
+                                className="accent-[#DC2626] shrink-0"
+                              />
+                              <span className="font-mono font-bold text-[#1D4ED8] tabular-nums shrink-0 w-10">
+                                #{st.no}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="font-semibold text-[#0F172A] truncate">
+                                  {st.nama}
+                                </div>
+                                <div className="text-[11px] text-[#64748B] truncate tabular-nums">
+                                  NISN {item.nisn} · {st.kelas} · R.{normalizeRoomLabel(st.ruang)}
+                                </div>
+                              </div>
+                            </label>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteStudent(st.no);
+                                setIndivSelectedNos((prev) => {
+                                  if (!prev.has(st.no)) return prev;
+                                  const next = new Set(prev);
+                                  next.delete(st.no);
+                                  return next;
+                                });
+                                flashNotice(`Peserta #${st.no} (${st.nama}) telah dihapus.`);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#FEE2E2] hover:bg-[#DC2626] text-[#B91C1C] hover:text-white font-semibold text-[11px] transition-colors shrink-0"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Hapus
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Bulk Selected Confirmation / Footer */}
+                  {indivConfirmBulk && indivSelectedNos.size > 0 ? (
+                    <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#FCA5A5] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[#991B1B]">
+                        Yakin menghapus {indivSelectedNos.size} peserta terpilih secara permanen?
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIndivConfirmBulk(false)}
+                          className="px-3 py-1.5 rounded-lg border border-[#CBD5E1] bg-white text-[#334155] font-semibold"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nos = Array.from(indivSelectedNos);
+                            onDeleteStudents(nos);
+                            setModal(null);
+                            setCurrentPage(1);
+                            flashNotice(`${nos.length} peserta terpilih berhasil dihapus.`);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Ya, Hapus {indivSelectedNos.size} Peserta
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EEF2F7]">
+                      <span className="text-xs text-[#64748B] tabular-nums">
+                        {indivSelectedNos.size > 0
+                          ? `${indivSelectedNos.size} peserta dipilih`
+                          : 'Centang peserta atau klik Hapus pada baris'}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setModal(null)}
+                          className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                        >
+                          Tutup
+                        </button>
+                        <button
+                          type="button"
+                          disabled={indivSelectedNos.size === 0}
+                          onClick={() => setIndivConfirmBulk(true)}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-45 text-white text-xs font-bold shadow-xs"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Hapus Terpilih ({indivSelectedNos.size})
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* Modal: Konfirmasi Hapus Semua Peserta */}
+            {modal.type === 'confirmDeleteAll' && (
+              <div className="p-5 sm:p-6 space-y-4">
+                <div className="flex items-start justify-between gap-3 border-b border-[#EEF2F7] pb-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center shrink-0">
+                      <AlertTriangle className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-display font-bold text-base text-[#0F172A]">
+                        Hapus Semua Data Peserta Ujian?
+                      </h3>
+                      <p className="text-xs text-[#64748B]">
+                        Seluruh {students.length} data peserta akan dihapus dari aplikasi &amp; Cloud.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setModal(null)}
+                    className="w-8 h-8 rounded-lg bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#475569] flex items-center justify-center"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] space-y-1.5 leading-relaxed">
+                  <div className="font-bold">
+                    Perhatian: {students.length} peserta ujian akan dikosongkan sekaligus.
+                  </div>
+                  <p>
+                    Perubahan ini langsung tersinkron ke Kartu PAS 2D, Mockup 3D, Stiker Meja,
+                    Denah Duduk, Daftar Hadir, Daftar Nama Peserta, dan penyimpanan Cloud. Anda
+                    tetap dapat memulihkan data bawaan ({STUDENTS_MASTER.length} siswa) atau
+                    mengimpor CSV baru kapan saja.
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#EEF2F7]">
+                  <button
+                    type="button"
+                    onClick={() => setModal(null)}
+                    className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const deletedCount = students.length;
+                      onDeleteAllStudents();
+                      setModal(null);
+                      setCurrentPage(1);
+                      flashNotice(`Seluruh ${deletedCount} data peserta telah dihapus.`);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold shadow-xs"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Ya, Hapus Semua ({students.length} Peserta)
                   </button>
                 </div>
               </div>

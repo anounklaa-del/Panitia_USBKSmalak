@@ -132,7 +132,7 @@
     },
     "PasDataset": {
       "title": "PasDataset",
-      "description": "Shared cloud-synced PAS exam dataset document (students, committee, schedules, proctors, proctor_matrix, berita_acara_overrides, room_allocations, rules_bell, settings_configs).",
+      "description": "Shared cloud-synced PAS exam dataset document (students, committee, teachers, schedules, proctors, proctor_matrix, berita_acara_overrides, room_allocations, rules_bell, settings_configs).",
       "type": "object",
       "properties": {
         "datasetType": {
@@ -140,6 +140,7 @@
           "enum": [
             "students",
             "committee",
+            "teachers",
             "schedules",
             "proctors",
             "proctor_matrix",

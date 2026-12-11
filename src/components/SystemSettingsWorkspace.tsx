@@ -37,6 +37,7 @@ import type { CommitteeMember } from '../data/committeeData';
 import { LOGO_RIGHT_DATA_URI, type StudentRecord } from '../data/pasData';
 import type { ProctorMatrixSession, ProctorRecord } from '../data/proctorData';
 import type { RulesAndBellConfig } from '../data/rulesAndBellData';
+import type { TeacherRecord } from '../data/teacherData';
 import {
   PAPER_DIMENSIONS,
   type AttendanceConfig,
@@ -82,6 +83,7 @@ export interface SystemBackupPayload {
   beritaAcaraConfig: BeritaAcaraConfig;
   students: StudentRecord[];
   committeeMembers: CommitteeMember[];
+  teachers?: TeacherRecord[];
   scheduleEntries: ExamScheduleEntry[];
   proctors: ProctorRecord[];
   proctorMatrix: ProctorMatrixSession[];
@@ -101,6 +103,7 @@ interface SystemSettingsWorkspaceProps {
   beritaAcaraConfig: BeritaAcaraConfig;
   students: StudentRecord[];
   committeeMembers: CommitteeMember[];
+  teachers?: TeacherRecord[];
   scheduleEntries: ExamScheduleEntry[];
   proctors: ProctorRecord[];
   proctorMatrix: ProctorMatrixSession[];
@@ -147,6 +150,7 @@ export const SystemSettingsWorkspace: React.FC<SystemSettingsWorkspaceProps> = (
   beritaAcaraConfig,
   students,
   committeeMembers,
+  teachers,
   scheduleEntries,
   proctors,
   proctorMatrix,
@@ -344,6 +348,7 @@ export const SystemSettingsWorkspace: React.FC<SystemSettingsWorkspaceProps> = (
       beritaAcaraConfig,
       students,
       committeeMembers,
+      teachers,
       scheduleEntries,
       proctors,
       proctorMatrix,

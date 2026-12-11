@@ -35,7 +35,7 @@ import { getLiveSchedulesMap } from '../utils/scheduleStore';
 interface ExportArchivePanelProps {
   filteredStudents: StudentRecord[];
   allStudents?: StudentRecord[];
-  selectedStudent: StudentRecord;
+  selectedStudent?: StudentRecord;
   config: PrepressConfig;
   groupingMode?: StickerGroupingMode;
   schedulesMap?: Record<string, ScheduleRow[]>;
@@ -82,7 +82,12 @@ export const ExportArchivePanel: React.FC<ExportArchivePanelProps> = ({
     [filteredStudents, config],
   );
 
-  const activeStudents = filteredStudents.length > 0 ? filteredStudents : [selectedStudent];
+  const activeStudents =
+    filteredStudents.length > 0
+      ? filteredStudents
+      : selectedStudent
+        ? [selectedStudent]
+        : [];
   const iccMeta = ICC_PROFILES[config.iccProfile];
   const deskLookup = useMemo(() => {
     const source = allStudents ?? filteredStudents;
@@ -124,6 +129,7 @@ export const ExportArchivePanel: React.FC<ExportArchivePanelProps> = ({
   };
 
   const handleDownloadLayeredSvg = (side: 'front' | 'back' | 'foldable') => {
+    if (!selectedStudent) return;
     const svg = generateLayeredCardSvg(
       selectedStudent,
       side,
@@ -205,7 +211,7 @@ export const ExportArchivePanel: React.FC<ExportArchivePanelProps> = ({
           </div>
           <button
             type="button"
-            disabled={busyTask !== null}
+            disabled={busyTask !== null || activeStudents.length === 0}
             onClick={handleDownloadZip}
             className="flex items-center gap-2 px-5 py-3 rounded-lg bg-[#1F3864] hover:bg-[#172B4D] disabled:opacity-60 text-white text-sm font-semibold shadow-xs hover:shadow transition-all duration-150 active:scale-[0.98] whitespace-nowrap shrink-0"
           >
@@ -322,7 +328,7 @@ export const ExportArchivePanel: React.FC<ExportArchivePanelProps> = ({
             <div className="space-y-2.5">
               <button
                 type="button"
-                disabled={busyTask !== null}
+                disabled={busyTask !== null || activeStudents.length === 0}
                 onClick={() => handleExportPdfx()}
                 className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-[#1F3864] hover:bg-[#172B4D] disabled:opacity-50 text-white text-xs font-semibold shadow-xs hover:shadow transition-all duration-150 active:scale-[0.98]"
               >
@@ -335,9 +341,9 @@ export const ExportArchivePanel: React.FC<ExportArchivePanelProps> = ({
 
               <button
                 type="button"
-                disabled={busyTask !== null}
+                disabled={busyTask !== null || activeStudents.length === 0}
                 onClick={() => handleExportPdfx('calibration')}
-                className="w-full flex items-center justify-between px-3.5 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] hover:border-[#94A3B8] text-[#1F3864] text-xs font-semibold shadow-2xs transition-all duration-150"
+                className="w-full flex items-center justify-between px-3.5 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] hover:border-[#94A3B8] disabled:opacity-50 text-[#1F3864] text-xs font-semibold shadow-2xs transition-all duration-150"
               >
                 <span>Lembar Tes Kalibrasi Duplex (+ / ○) PDF/X-1a</span>
                 <span className="font-mono text-[11px]">2 Hal</span>
@@ -345,29 +351,34 @@ export const ExportArchivePanel: React.FC<ExportArchivePanelProps> = ({
 
               <div className="pt-2 border-t border-[#E2E8F0]">
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B] mb-2">
-                  Sumber Vector Berlapis SVG (#{selectedStudent.no} · {selectedStudent.kelas})
+                  {selectedStudent
+                    ? `Sumber Vector Berlapis SVG (#${selectedStudent.no} · ${selectedStudent.kelas})`
+                    : 'Sumber Vector Berlapis SVG (Belum ada peserta)'}
                 </p>
                 <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
+                    disabled={!selectedStudent}
                     onClick={() => handleDownloadLayeredSvg('front')}
-                    className="flex items-center justify-center gap-1 px-2 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] hover:border-[#94A3B8] text-xs font-medium text-[#1F3864] transition-colors"
+                    className="flex items-center justify-center gap-1 px-2 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] hover:border-[#94A3B8] disabled:opacity-40 text-xs font-medium text-[#1F3864] transition-colors"
                   >
                     <Layers className="w-3.5 h-3.5" />
                     Depan
                   </button>
                   <button
                     type="button"
+                    disabled={!selectedStudent}
                     onClick={() => handleDownloadLayeredSvg('back')}
-                    className="flex items-center justify-center gap-1 px-2 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] hover:border-[#94A3B8] text-xs font-medium text-[#1F3864] transition-colors"
+                    className="flex items-center justify-center gap-1 px-2 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] hover:border-[#94A3B8] disabled:opacity-40 text-xs font-medium text-[#1F3864] transition-colors"
                   >
                     <Layers className="w-3.5 h-3.5" />
                     Belakang
                   </button>
                   <button
                     type="button"
+                    disabled={!selectedStudent}
                     onClick={() => handleDownloadLayeredSvg('foldable')}
-                    className="flex items-center justify-center gap-1 px-2 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] hover:border-[#94A3B8] text-xs font-medium text-[#1F3864] transition-colors"
+                    className="flex items-center justify-center gap-1 px-2 py-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F1F5F9] hover:border-[#94A3B8] disabled:opacity-40 text-xs font-medium text-[#1F3864] transition-colors"
                   >
                     <Layers className="w-3.5 h-3.5" />
                     Lipat 2-Sisi

@@ -1,9 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   Calendar,
   Check,
   CheckCircle2,
+  CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -27,6 +30,7 @@ import {
 } from 'lucide-react';
 import { type ScheduleRow, type StudentRecord } from '../data/pasData';
 import {
+  DEFAULT_SEATING_CONFIG,
   PAPER_DIMENSIONS,
   type MainWorkspaceTab,
   type PaperPreset,
@@ -62,7 +66,26 @@ export interface RoomAllocationOverride {
   capacity: number;
   supervisor: string;
   note?: string;
+  excluded?: boolean;
 }
+
+type SeatingDeleteModal =
+  | null
+  | {
+      type: 'confirmDelete';
+      title: string;
+      subtitle: string;
+      roomCodes: string[];
+    }
+  | {
+      type: 'confirmDeleteAll';
+    }
+  | {
+      type: 'confirmResetDefaults';
+    }
+  | {
+      type: 'markDelete';
+    };
 
 interface SeatingPlanStudioProps {
   students: StudentRecord[];
@@ -207,6 +230,18 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
   const [editCapacity, setEditCapacity] = useState<string>('66');
   const [editSupervisor, setEditSupervisor] = useState<string>('');
   const [editNote, setEditNote] = useState<string>('');
+  const [manageMenuOpen, setManageMenuOpen] = useState(false);
+  const [selectedRoomCodes, setSelectedRoomCodes] = useState<Set<string>>(() => new Set());
+  const [deleteModal, setDeleteModal] = useState<SeatingDeleteModal>(null);
+  const [markSearch, setMarkSearch] = useState('');
+  const [markSelectedCodes, setMarkSelectedCodes] = useState<Set<string>>(() => new Set());
+  const [markConfirmBulk, setMarkConfirmBulk] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  const flashNotice = (msg: string) => {
+    setSyncNotice(msg);
+    setTimeout(() => setSyncNotice((cur) => (cur === msg ? null : cur)), 4000);
+  };
 
   const persistOverrides = (next: Record<string, RoomAllocationOverride>) => {
     if (onRoomOverridesChange) {
@@ -221,7 +256,11 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
     }
   };
 
-  const rooms = useMemo(() => getSortedRoomList(students), [students]);
+  const allStudentRooms = useMemo(() => getSortedRoomList(students), [students]);
+  const rooms = useMemo(
+    () => allStudentRooms.filter((r) => !roomOverrides[r]?.excluded),
+    [allStudentRooms, roomOverrides],
+  );
   const allStudentClasses = useMemo(
     () => [...new Set(students.map((s) => s.kelas.trim()).filter(Boolean))].sort(compareNumericStrings),
     [students],
@@ -237,17 +276,16 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
     [students, seatingConfig.classGrouping, seatingConfig.dataSource, seatingConfig.selectedRoom],
   );
 
-  const roomPlans = useMemo(
-    () =>
-      buildRoomSeatingPlans(
-        students,
-        filteredCardStudents,
-        groupingMode,
-        seatingConfig,
-        cardFilterDesc,
-      ),
-    [students, filteredCardStudents, groupingMode, seatingConfig, cardFilterDesc],
-  );
+  const roomPlans = useMemo(() => {
+    const activeSet = new Set(rooms);
+    return buildRoomSeatingPlans(
+      students,
+      filteredCardStudents,
+      groupingMode,
+      seatingConfig,
+      cardFilterDesc,
+    ).filter((plan) => activeSet.has(plan.ruang));
+  }, [students, filteredCardStudents, groupingMode, seatingConfig, cardFilterDesc, rooms]);
 
   const pages = useMemo(
     () => buildSeatingPages(roomPlans, seatingConfig.variant),
@@ -332,10 +370,61 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
   const showingFrom = filteredAllocationRows.length === 0 ? 0 : tableStartIdx + 1;
   const showingTo = Math.min(filteredAllocationRows.length, tableStartIdx + TABLE_PAGE_SIZE);
 
-  const avgPerRoom = rooms.length > 0 ? Math.round(students.length / rooms.length) : 0;
+  const validSelectedRooms = useMemo(() => {
+    const valid = new Set(rooms);
+    const next = new Set<string>();
+    for (const code of selectedRoomCodes) {
+      if (valid.has(code)) next.add(code);
+    }
+    return next;
+  }, [rooms, selectedRoomCodes]);
+
+  const pageRoomCodes = useMemo(
+    () => pagedAllocationRows.map((r) => r.roomCode),
+    [pagedAllocationRows],
+  );
+  const filteredRoomCodes = useMemo(
+    () => filteredAllocationRows.map((r) => r.roomCode),
+    [filteredAllocationRows],
+  );
+  const allPageRoomsChecked =
+    pageRoomCodes.length > 0 && pageRoomCodes.every((c) => validSelectedRooms.has(c));
+
+  const toggleRoomCodes = (codes: string[]) => {
+    if (codes.length === 0) return;
+    setSelectedRoomCodes((prev) => {
+      const next = new Set(prev);
+      const allSelected = codes.every((c) => next.has(c));
+      if (allSelected) {
+        for (const c of codes) next.delete(c);
+      } else {
+        for (const c of codes) next.add(c);
+      }
+      return next;
+    });
+  };
+
+  const markFilteredRoomRows = useMemo(() => {
+    const q = markSearch.trim().toLowerCase();
+    if (!q) return roomAllocationRows;
+    return roomAllocationRows.filter(
+      (r) =>
+        r.roomLabel.toLowerCase().includes(q) ||
+        r.roomCode.toLowerCase().includes(q) ||
+        r.classesLabel.toLowerCase().includes(q) ||
+        r.supervisor.toLowerCase().includes(q) ||
+        r.subjectDisplay.toLowerCase().includes(q),
+    );
+  }, [roomAllocationRows, markSearch]);
+
+  const activeRoomStudentCount = useMemo(
+    () => roomAllocationRows.reduce((sum, r) => sum + r.studentCount, 0),
+    [roomAllocationRows],
+  );
+  const avgPerRoom = rooms.length > 0 ? Math.round(activeRoomStudentCount / rooms.length) : 0;
   const allocatedRoomsCount = roomAllocationRows.filter((r) => r.studentCount > 0).length;
   const completionPct =
-    rooms.length > 0 ? Math.round((allocatedRoomsCount / rooms.length) * 100) : 100;
+    rooms.length > 0 ? Math.round((allocatedRoomsCount / rooms.length) * 100) : 0;
 
   const totalPages = Math.max(1, pages.length);
   const safePageIdx = Math.min(pageIndex, totalPages - 1);
@@ -379,15 +468,66 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
         capacity: nextCap,
         supervisor: nextSup,
         note: editNote.trim(),
+        excluded: false,
       },
     });
     setEditingRoom(null);
+    flashNotice(`Pengaturan Ruang ${editingRoom} berhasil diperbarui.`);
   };
 
   const handleClearRoomOverride = (roomCode: string) => {
     const next = { ...roomOverrides };
     delete next[roomCode];
     persistOverrides(next);
+  };
+
+  const handleExcludeRooms = (roomCodes: string[]) => {
+    const next = { ...roomOverrides };
+    const rowLookup = new Map(roomAllocationRows.map((r) => [r.roomCode, r]));
+    for (const code of roomCodes) {
+      const existing = next[code];
+      const row = rowLookup.get(code);
+      next[code] = {
+        capacity: existing?.capacity ?? row?.capacity ?? 36,
+        supervisor: existing?.supervisor ?? row?.supervisor ?? DEFAULT_SUPERVISORS[0],
+        ...(existing?.note ? { note: existing.note } : {}),
+        excluded: true,
+      };
+    }
+    persistOverrides(next);
+    setSelectedRoomCodes((prev) => {
+      const updated = new Set(prev);
+      for (const code of roomCodes) updated.delete(code);
+      return updated;
+    });
+    if (previewRoom && roomCodes.includes(previewRoom)) {
+      setPreviewRoom(null);
+    }
+    if (filterRoom && roomCodes.includes(filterRoom)) {
+      setFilterRoom('');
+    }
+    if (seatingConfig.selectedRoom && roomCodes.includes(seatingConfig.selectedRoom)) {
+      onSeatingConfigChange({ selectedRoom: '' });
+    }
+    onPageIndexChange(0);
+  };
+
+  const handleResetAllRooms = () => {
+    persistOverrides({});
+    onSeatingConfigChange(DEFAULT_SEATING_CONFIG);
+    setSelectedRoomCodes(new Set());
+    setFilterClass('');
+    setFilterRoom('');
+    setTablePage(1);
+    onPageIndexChange(0);
+  };
+
+  const openMarkDeleteModal = () => {
+    setManageMenuOpen(false);
+    setMarkSearch('');
+    setMarkSelectedCodes(new Set(validSelectedRooms));
+    setMarkConfirmBulk(false);
+    setDeleteModal({ type: 'markDelete' });
   };
 
   const handleExportAllocationsExcel = () => {
@@ -954,6 +1094,24 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
               </nav>
             </section>
 
+            {/* Action Toast Feedback */}
+            {syncNotice && (
+              <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-semibold shadow-2xs">
+                <span className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0" />
+                  {syncNotice}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSyncNotice(null)}
+                  className="p-1 rounded hover:bg-[#D1FAE5] text-[#047857]"
+                  aria-label="Tutup pemberitahuan"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {/* 4 Pastel Summary KPI Cards */}
             <section className="grid grid-cols-2 xl:grid-cols-4 gap-3.5">
               {/* Card 1: Total Peserta */}
@@ -966,7 +1124,7 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="font-display font-extrabold text-3xl text-[#0F172A] leading-none tabular-nums">
-                    {students.length}
+                    {activeRoomStudentCount}
                   </div>
                   <div className="text-xs font-semibold text-[#1E3A8A] mt-1 truncate">
                     Total Peserta
@@ -1100,28 +1258,150 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  disabled={pages.length === 0}
                   onClick={() => setViewMode('sheet')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
                 >
                   <Search className="w-3.5 h-3.5" />
                   Tampilkan Denah Cetak
                 </button>
                 <button
                   type="button"
+                  disabled={pages.length === 0}
                   onClick={() => onPrintSeating('all')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#10B981] hover:bg-[#059669] disabled:opacity-45 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   Cetak Daftar
                 </button>
                 <button
                   type="button"
+                  disabled={filteredAllocationRows.length === 0}
                   onClick={handleExportAllocationsExcel}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-45 text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5" />
                   Export Excel
                 </button>
+
+                {/* Dropdown Menu: Reset Ulang / Hapus yang Ditandai / Hapus Semua */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setManageMenuOpen((prev) => !prev)}
+                    aria-expanded={manageMenuOpen}
+                    aria-haspopup="menu"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-bold shadow-xs transition-colors whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Reset / Hapus
+                    {validSelectedRooms.size > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-white text-[#DC2626] text-[10px] font-extrabold tabular-nums">
+                        {validSelectedRooms.size}
+                      </span>
+                    )}
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                        manageMenuOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {manageMenuOpen && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-20"
+                        onClick={() => setManageMenuOpen(false)}
+                        aria-hidden="true"
+                      />
+                      <div
+                        role="menu"
+                        className="absolute right-0 mt-1.5 w-72 rounded-xl bg-white border border-[#DCE5F2] shadow-xl p-1.5 z-30 space-y-1"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={rooms.length === 0}
+                          onClick={() => {
+                            if (validSelectedRooms.size > 0) {
+                              const codes = [...validSelectedRooms].sort(compareNumericStrings);
+                              setManageMenuOpen(false);
+                              setDeleteModal({
+                                type: 'confirmDelete',
+                                title: `Hapus ${codes.length} Ruang yang Ditandai?`,
+                                subtitle: `Ruang ${codes.join(', ')} akan dihapus dari Denah Ruang & hasil cetak.`,
+                                roomCodes: codes,
+                              });
+                            } else {
+                              openMarkDeleteModal();
+                            }
+                          }}
+                          className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#FEF2F2] disabled:opacity-45 text-left transition-colors"
+                        >
+                          <div className="w-7 h-7 rounded-lg bg-[#FEE2E2] text-[#DC2626] flex items-center justify-center shrink-0 mt-0.5">
+                            <CheckSquare className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-[#0F172A]">
+                              Hapus yang Ditandai
+                              {validSelectedRooms.size > 0 ? ` (${validSelectedRooms.size})` : ''}
+                            </div>
+                            <div className="text-[11px] text-[#64748B] leading-snug">
+                              {validSelectedRooms.size > 0
+                                ? `Hapus ${validSelectedRooms.size} ruang yang sedang dicentang`
+                                : 'Pilih & centang ruang tertentu dari Denah Ruang'}
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={rooms.length === 0}
+                          onClick={() => {
+                            setManageMenuOpen(false);
+                            setDeleteModal({ type: 'confirmDeleteAll' });
+                          }}
+                          className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#FEF2F2] disabled:opacity-45 text-left transition-colors"
+                        >
+                          <div className="w-7 h-7 rounded-lg bg-[#DC2626] text-white flex items-center justify-center shrink-0 mt-0.5">
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-[#B91C1C]">Hapus Semua</div>
+                            <div className="text-[11px] text-[#64748B] leading-snug">
+                              Kosongkan seluruh {rooms.length} ruang dari Denah Ruang
+                            </div>
+                          </div>
+                        </button>
+
+                        <div className="border-t border-[#EEF2F7] my-0.5" />
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setManageMenuOpen(false);
+                            setDeleteModal({ type: 'confirmResetDefaults' });
+                          }}
+                          className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#EFF6FF] text-left transition-colors"
+                        >
+                          <div className="w-7 h-7 rounded-lg bg-[#DBEAFE] text-[#1D4ED8] flex items-center justify-center shrink-0 mt-0.5">
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-[#0F295C]">
+                              Reset Ulang Denah Ruang
+                            </div>
+                            <div className="text-[11px] text-[#64748B] leading-snug">
+                              Pulihkan seluruh ruang &amp; pengaturan tata letak bawaan
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
             </section>
 
@@ -1155,10 +1435,73 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
                     )}
                   </div>
 
+                  {/* Selection Action Bar */}
+                  {validSelectedRooms.size > 0 && (
+                    <div className="mb-3 px-3.5 py-2 rounded-xl bg-[#FEF2F2] border border-[#FECACA] flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-[#991B1B]">
+                        <CheckSquare className="w-4 h-4 text-[#DC2626] shrink-0" />
+                        <span className="font-bold tabular-nums">
+                          {validSelectedRooms.size} ruang ditandai
+                        </span>
+                        {filteredRoomCodes.some((c) => !validSelectedRooms.has(c)) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedRoomCodes((prev) => {
+                                const next = new Set(prev);
+                                for (const c of filteredRoomCodes) next.add(c);
+                                return next;
+                              })
+                            }
+                            className="px-2 py-0.5 rounded bg-white border border-[#FCA5A5] text-[#B91C1C] hover:bg-[#FEE2E2] text-[11px] font-semibold"
+                          >
+                            Tandai semua {filteredRoomCodes.length} tampil
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedRoomCodes(new Set())}
+                          className="px-2.5 py-1 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-[11px] font-semibold"
+                        >
+                          Batal Pilihan
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const codes = [...validSelectedRooms].sort(compareNumericStrings);
+                            setDeleteModal({
+                              type: 'confirmDelete',
+                              title: `Hapus ${codes.length} Ruang yang Ditandai?`,
+                              subtitle: `Ruang ${codes.join(', ')} akan dihapus dari Denah Ruang & hasil cetak.`,
+                              roomCodes: codes,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-[11px] font-bold shadow-2xs"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Hapus yang Ditandai ({validSelectedRooms.size})
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="overflow-x-auto rounded-xl border border-[#DCE5F2]">
                     <table className="w-full text-left border-collapse text-xs">
                       <thead>
                         <tr className="bg-[#DCE8FB] text-[#0F295C] font-display font-bold border-b border-[#C7DAFA]">
+                          <th className="py-2.5 px-2.5 w-9 text-center">
+                            <input
+                              type="checkbox"
+                              checked={allPageRoomsChecked}
+                              disabled={pageRoomCodes.length === 0}
+                              onChange={() => toggleRoomCodes(pageRoomCodes)}
+                              aria-label="Tandai semua ruang pada halaman ini"
+                              title="Tandai semua ruang pada halaman ini"
+                              className="accent-[#DC2626] cursor-pointer disabled:cursor-not-allowed"
+                            />
+                          </th>
                           <th className="py-2.5 px-2.5 w-10 text-center">No</th>
                           <th className="py-2.5 px-2.5 whitespace-nowrap">Ruang</th>
                           <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Kapasitas</th>
@@ -1174,68 +1517,107 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
                       <tbody className="divide-y divide-[#EEF2F7]">
                         {pagedAllocationRows.length === 0 ? (
                           <tr>
-                            <td colSpan={8} className="py-10 text-center text-[#64748B]">
-                              Tidak ada ruang yang cocok dengan filter kelas/ruang saat ini.
+                            <td colSpan={9} className="py-10 px-4 text-center text-[#64748B]">
+                              {rooms.length === 0 ? (
+                                <div className="flex flex-col items-center gap-3">
+                                  <p className="font-semibold text-[#1E293B]">
+                                    Seluruh denah pembagian ruang telah dikosongkan.
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteModal({ type: 'confirmResetDefaults' })}
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    Reset Ulang Denah Ruang
+                                  </button>
+                                </div>
+                              ) : (
+                                'Tidak ada ruang yang cocok dengan filter kelas/ruang saat ini.'
+                              )}
                             </td>
                           </tr>
                         ) : (
-                          pagedAllocationRows.map((row, idx) => (
-                            <tr key={row.roomCode} className="hover:bg-[#F8FAFF] transition-colors">
-                              <td className="py-2.5 px-2.5 text-center font-mono text-[#334155] tabular-nums">
-                                {tableStartIdx + idx + 1}
-                              </td>
-                              <td className="py-2.5 px-2.5 font-semibold text-[#0F172A] whitespace-nowrap">
-                                {row.roomLabel}
-                              </td>
-                              <td className="py-2.5 px-2.5 text-center font-mono text-[#334155] tabular-nums">
-                                {row.capacity}
-                              </td>
-                              <td className="py-2.5 px-2.5 text-center font-mono font-bold text-[#1D4ED8] tabular-nums">
-                                {row.studentCount}
-                              </td>
-                              <td className="py-2.5 px-2.5 text-[#1E293B] whitespace-nowrap">
-                                {row.classesLabel}
-                              </td>
-                              <td
-                                className="py-2.5 px-2.5 text-[#334155] max-w-[150px] truncate"
-                                title={row.subjectDisplay}
+                          pagedAllocationRows.map((row, idx) => {
+                            const isChecked = validSelectedRooms.has(row.roomCode);
+                            return (
+                              <tr
+                                key={row.roomCode}
+                                className={`transition-colors ${
+                                  isChecked ? 'bg-[#FEF2F2]/80 hover:bg-[#FEF2F2]' : 'hover:bg-[#F8FAFF]'
+                                }`}
                               >
-                                {row.subjectDisplay}
-                              </td>
-                              <td className="py-2.5 px-2.5 text-[#1E293B] whitespace-nowrap">
-                                {row.supervisor}
-                              </td>
-                              <td className="py-2 px-2.5 text-center whitespace-nowrap">
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => setPreviewRoom(row.roomCode)}
-                                    title={`Lihat denah kursi ${row.roomLabel}`}
-                                    className="w-7 h-7 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white flex items-center justify-center shadow-2xs transition-colors"
-                                  >
-                                    <Eye className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditRoom(row)}
-                                    title={`Edit kapasitas & pengawas ${row.roomLabel}`}
-                                    className="w-7 h-7 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white flex items-center justify-center shadow-2xs transition-colors"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleClearRoomOverride(row.roomCode)}
-                                    disabled={!roomOverrides[row.roomCode]}
-                                    title="Kembalikan pengawas & kapasitas bawaan"
-                                    className="w-7 h-7 rounded-md bg-[#EF4444] hover:bg-[#DC2626] disabled:opacity-40 text-white flex items-center justify-center shadow-2xs transition-colors"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          ))
+                                <td className="py-2.5 px-2.5 text-center">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={() => toggleRoomCodes([row.roomCode])}
+                                    aria-label={`Tandai ${row.roomLabel}`}
+                                    className="accent-[#DC2626] cursor-pointer"
+                                  />
+                                </td>
+                                <td className="py-2.5 px-2.5 text-center font-mono text-[#334155] tabular-nums">
+                                  {tableStartIdx + idx + 1}
+                                </td>
+                                <td className="py-2.5 px-2.5 font-semibold text-[#0F172A] whitespace-nowrap">
+                                  {row.roomLabel}
+                                </td>
+                                <td className="py-2.5 px-2.5 text-center font-mono text-[#334155] tabular-nums">
+                                  {row.capacity}
+                                </td>
+                                <td className="py-2.5 px-2.5 text-center font-mono font-bold text-[#1D4ED8] tabular-nums">
+                                  {row.studentCount}
+                                </td>
+                                <td className="py-2.5 px-2.5 text-[#1E293B] whitespace-nowrap">
+                                  {row.classesLabel}
+                                </td>
+                                <td
+                                  className="py-2.5 px-2.5 text-[#334155] max-w-[150px] truncate"
+                                  title={row.subjectDisplay}
+                                >
+                                  {row.subjectDisplay}
+                                </td>
+                                <td className="py-2.5 px-2.5 text-[#1E293B] whitespace-nowrap">
+                                  {row.supervisor}
+                                </td>
+                                <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewRoom(row.roomCode)}
+                                      title={`Lihat denah kursi ${row.roomLabel}`}
+                                      className="w-7 h-7 rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] text-white flex items-center justify-center shadow-2xs transition-colors"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditRoom(row)}
+                                      title={`Edit kapasitas & pengawas ${row.roomLabel}`}
+                                      className="w-7 h-7 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white flex items-center justify-center shadow-2xs transition-colors"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDeleteModal({
+                                          type: 'confirmDelete',
+                                          title: `Hapus ${row.roomLabel} dari Denah Ruang?`,
+                                          subtitle: `${row.studentCount} peserta (${row.classesLabel}) tidak akan ditampilkan di Denah Ruang hingga Anda menekan Reset Ulang.`,
+                                          roomCodes: [row.roomCode],
+                                        })
+                                      }
+                                      title={`Hapus ${row.roomLabel} dari Denah Ruang`}
+                                      className="w-7 h-7 rounded-md bg-[#EF4444] hover:bg-[#DC2626] text-white flex items-center justify-center shadow-2xs transition-colors"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>
@@ -1251,11 +1633,11 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
                     {Object.keys(roomOverrides).length > 0 && (
                       <button
                         type="button"
-                        onClick={() => persistOverrides({})}
+                        onClick={() => setDeleteModal({ type: 'confirmResetDefaults' })}
                         className="inline-flex items-center gap-1 text-[#1D4ED8] hover:underline font-medium"
                       >
                         <RotateCcw className="w-3 h-3" />
-                        Reset Pengaturan Ruang
+                        Reset Ulang Denah
                       </button>
                     )}
                   </div>
@@ -1325,35 +1707,52 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {roomAllocationRows.map((row) => (
+                  {roomAllocationRows.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-6 text-center space-y-2.5">
+                      <p className="text-xs font-semibold text-[#475569]">
+                        Belum ada denah ruang aktif ditampilkan.
+                      </p>
                       <button
-                        key={row.roomCode}
                         type="button"
-                        onClick={() => setPreviewRoom(row.roomCode)}
-                        className="group flex items-center gap-2.5 p-2.5 rounded-xl border border-[#DCE5F2] bg-[#F4F8FF] hover:bg-[#E8F1FF] hover:border-[#93C5FD] transition-all text-left"
+                        onClick={() => setDeleteModal({ type: 'confirmResetDefaults' })}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold"
                       >
-                        <div className="w-8 h-8 rounded-lg bg-[#2563EB] group-hover:bg-[#1D4ED8] text-white flex items-center justify-center shrink-0 shadow-2xs">
-                          <LayoutGrid className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-[#0F172A] truncate">
-                            {row.roomLabel}
-                          </div>
-                          <div className="text-[11px] font-medium text-[#475569] tabular-nums">
-                            ({row.studentCount} Peserta)
-                          </div>
-                        </div>
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Reset Ulang Denah
                       </button>
-                    ))}
-                  </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2.5">
+                      {roomAllocationRows.map((row) => (
+                        <button
+                          key={row.roomCode}
+                          type="button"
+                          onClick={() => setPreviewRoom(row.roomCode)}
+                          className="group flex items-center gap-2.5 p-2.5 rounded-xl border border-[#DCE5F2] bg-[#F4F8FF] hover:bg-[#E8F1FF] hover:border-[#93C5FD] transition-all text-left"
+                        >
+                          <div className="w-8 h-8 rounded-lg bg-[#2563EB] group-hover:bg-[#1D4ED8] text-white flex items-center justify-center shrink-0 shadow-2xs">
+                            <LayoutGrid className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-[#0F172A] truncate">
+                              {row.roomLabel}
+                            </div>
+                            <div className="text-[11px] font-medium text-[#475569] tabular-nums">
+                              ({row.studentCount} Peserta)
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="pt-3 mt-3 border-t border-[#EEF2F7]">
                   <button
                     type="button"
+                    disabled={pages.length === 0}
                     onClick={() => setViewMode('sheet')}
-                    className="w-full py-2 px-3 rounded-xl bg-[#EEF4FF] hover:bg-[#DCE8FB] text-[#1D4ED8] text-xs font-bold transition-colors flex items-center justify-center gap-1.5"
+                    className="w-full py-2 px-3 rounded-xl bg-[#EEF4FF] hover:bg-[#DCE8FB] disabled:opacity-45 text-[#1D4ED8] text-xs font-bold transition-colors flex items-center justify-center gap-1.5"
                   >
                     <LayoutGrid className="w-3.5 h-3.5" />
                     Buka Pratinjau Denah Kursi 1:1mm ({pages.length} Hal)
@@ -1427,16 +1826,22 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
                     <span className="w-24 text-[#475569]">Total Peserta</span>
                     <span>:</span>
                     <strong className="font-mono tabular-nums text-[#0F172A]">
-                      {students.length} Peserta
+                      {activeRoomStudentCount} Peserta
                     </strong>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="w-24 text-[#475569]">Status</span>
                     <span>:</span>
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#22C55E] text-white text-[11px] font-bold">
-                      <Check className="w-3 h-3" />
-                      Siap Pelaksanaan
-                    </span>
+                    {rooms.length > 0 ? (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#22C55E] text-white text-[11px] font-bold">
+                        <Check className="w-3 h-3" />
+                        Siap Pelaksanaan
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#F59E0B] text-white text-[11px] font-bold">
+                        Belum Ada Ruang Aktif
+                      </span>
+                    )}
                   </div>
                 </div>
               </section>
@@ -1605,13 +2010,24 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
 
           <div className="flex-1 overflow-auto p-6">
             {!activePage ? (
-              <div className="max-w-md mx-auto mt-16 bg-white border border-[#E2E8F0] rounded-xl shadow-xs p-8 text-center">
+              <div className="max-w-md mx-auto mt-16 bg-white border border-[#E2E8F0] rounded-xl shadow-xs p-8 text-center space-y-3">
                 <p className="font-display font-bold text-[#1F3864] text-base">
-                  Tidak ada data ruang ditemukan
+                  Tidak ada data denah ruang ditemukan
                 </p>
-                <p className="text-sm text-[#55637A] mt-1">
-                  Tambahkan data siswa atau pilih ruang lain untuk membuat denah tempat duduk.
+                <p className="text-sm text-[#55637A]">
+                  Pulihkan denah ruang bawaan atau ubah filter ruang untuk membuat denah tempat
+                  duduk.
                 </p>
+                {allStudentRooms.length > rooms.length && (
+                  <button
+                    type="button"
+                    onClick={() => setDeleteModal({ type: 'confirmResetDefaults' })}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Reset Ulang Denah Ruang
+                  </button>
+                )}
               </div>
             ) : (
               <div
@@ -1768,23 +2184,428 @@ export const SeatingPlanStudio: React.FC<SeatingPlanStudioProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#EEF2F7]">
-              <button
-                type="button"
-                onClick={() => setEditingRoom(null)}
-                className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
-              >
-                Batal
-              </button>
-              <button
-                type="submit"
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold shadow-xs"
-              >
-                <Check className="w-3.5 h-3.5" />
-                Simpan Perubahan
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#EEF2F7]">
+              {roomOverrides[editingRoom] ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleClearRoomOverride(editingRoom);
+                    setEditingRoom(null);
+                    flashNotice(`Pengaturan Ruang ${editingRoom} dikembalikan ke bawaan.`);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#EEF2F7] text-xs font-semibold text-[#1D4ED8]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Ruang Ini
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingRoom(null)}
+                  className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold shadow-xs"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  Simpan Perubahan
+                </button>
+              </div>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Konfirmasi Hapus 1 atau Beberapa Ruang */}
+      {deleteModal?.type === 'confirmDelete' && (
+        <div
+          className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="p-5 space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-display font-bold text-base text-[#0F295C]">
+                    {deleteModal.title}
+                  </h3>
+                  <p className="text-xs text-[#64748B] mt-0.5">{deleteModal.subtitle}</p>
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDeleteModal(null)}
+                  className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const count = deleteModal.roomCodes.length;
+                    handleExcludeRooms(deleteModal.roomCodes);
+                    setDeleteModal(null);
+                    flashNotice(
+                      `${count} ruang dihapus dari Denah Ruang & tersinkron ke Cloud.`,
+                    );
+                  }}
+                  className="px-4 py-2 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-bold"
+                >
+                  Ya, Hapus Ruang
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Tandai & Hapus Beberapa Denah Ruang */}
+      {deleteModal?.type === 'markDelete' && (() => {
+        const allMarkChecked =
+          markFilteredRoomRows.length > 0 &&
+          markFilteredRoomRows.every((r) => markSelectedCodes.has(r.roomCode));
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#E2E8F0] flex items-start justify-between gap-3 bg-[#F8FAFC]">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] flex items-center justify-center shrink-0">
+                    <CheckSquare className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-[#0F295C]">
+                      Tandai &amp; Hapus Denah Ruang
+                    </h3>
+                    <p className="text-xs text-[#64748B]">
+                      Centang ruang yang ingin dihapus dari Denah Ruang atau hapus langsung per
+                      baris.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteModal(null)}
+                  className="w-8 h-8 rounded-lg hover:bg-[#E2E8F0] text-[#475569] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3 flex-1 overflow-hidden flex flex-col">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={markSearch}
+                      onChange={(e) => setMarkSearch(e.target.value)}
+                      placeholder="Cari nomor ruang, kelas, mapel, atau pengawas..."
+                      className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-[#CBD5E1] bg-white text-[#0F172A] focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={markFilteredRoomRows.length === 0}
+                    onClick={() => {
+                      setMarkConfirmBulk(false);
+                      setMarkSelectedCodes((prev) => {
+                        const next = new Set(prev);
+                        if (allMarkChecked) {
+                          for (const r of markFilteredRoomRows) next.delete(r.roomCode);
+                        } else {
+                          for (const r of markFilteredRoomRows) next.add(r.roomCode);
+                        }
+                        return next;
+                      });
+                    }}
+                    className="px-3 py-2 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F1F5F9] disabled:opacity-45 text-xs font-semibold text-[#1E293B]"
+                  >
+                    {allMarkChecked ? 'Batal Pilih Tampil' : 'Tandai Semua Tampil'}
+                  </button>
+                  {markSelectedCodes.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMarkSelectedCodes(new Set());
+                        setMarkConfirmBulk(false);
+                      }}
+                      className="text-xs font-semibold text-[#2563EB] hover:underline"
+                    >
+                      Reset ({markSelectedCodes.size})
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex-1 min-h-[200px] max-h-80 overflow-y-auto rounded-xl border border-[#DCE5F2] divide-y divide-[#EEF2F7]">
+                  {markFilteredRoomRows.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-[#64748B]">
+                      Tidak ada ruang yang cocok dengan pencarian.
+                    </div>
+                  ) : (
+                    markFilteredRoomRows.map((row) => {
+                      const checked = markSelectedCodes.has(row.roomCode);
+                      return (
+                        <div
+                          key={row.roomCode}
+                          className={`flex items-center justify-between gap-3 px-3 py-2.5 text-xs transition-colors ${
+                            checked ? 'bg-[#FEF2F2]' : 'hover:bg-[#F8FAFF]'
+                          }`}
+                        >
+                          <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                setMarkConfirmBulk(false);
+                                setMarkSelectedCodes((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(row.roomCode)) next.delete(row.roomCode);
+                                  else next.add(row.roomCode);
+                                  return next;
+                                });
+                              }}
+                              className="accent-[#DC2626] shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-[#0F295C] truncate">
+                                {row.roomLabel} · {row.studentCount} Peserta
+                              </div>
+                              <div className="text-[11px] text-[#64748B] truncate">
+                                Kelas {row.classesLabel} · Kapasitas {row.capacity} · {row.supervisor}
+                              </div>
+                            </div>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              handleExcludeRooms([row.roomCode]);
+                              setMarkSelectedCodes((prev) => {
+                                const next = new Set(prev);
+                                next.delete(row.roomCode);
+                                return next;
+                              });
+                              flashNotice(`${row.roomLabel} telah dihapus dari Denah Ruang.`);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#FEE2E2] hover:bg-[#DC2626] text-[#B91C1C] hover:text-white font-semibold text-[11px] transition-colors shrink-0"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Hapus
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {markConfirmBulk && markSelectedCodes.size > 0 ? (
+                  <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#FCA5A5] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-[#991B1B]">
+                      Yakin menghapus {markSelectedCodes.size} ruang dari Denah Ruang?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMarkConfirmBulk(false)}
+                        className="px-3 py-1.5 rounded-lg border border-[#CBD5E1] bg-white text-[#334155] font-semibold"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const codes = [...markSelectedCodes].sort(compareNumericStrings);
+                          handleExcludeRooms(codes);
+                          setDeleteModal(null);
+                          setTablePage(1);
+                          flashNotice(`${codes.length} ruang berhasil dihapus dari Denah Ruang.`);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Ya, Hapus {markSelectedCodes.size} Ruang
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0]">
+                    <span className="text-xs text-[#64748B] tabular-nums">
+                      {markSelectedCodes.size > 0
+                        ? `${markSelectedCodes.size} ruang ditandai`
+                        : 'Centang ruang yang ingin dihapus'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDeleteModal(null)}
+                        className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                      >
+                        Tutup
+                      </button>
+                      <button
+                        type="button"
+                        disabled={markSelectedCodes.size === 0}
+                        onClick={() => setMarkConfirmBulk(true)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-45 text-white text-xs font-bold shadow-xs"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Hapus Terpilih ({markSelectedCodes.size})
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal: Konfirmasi Hapus Semua Denah Ruang */}
+      {deleteModal?.type === 'confirmDeleteAll' && (
+        <div
+          className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-[#EEF2F7] pb-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center shrink-0">
+                    <AlertTriangle className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-[#0F295C]">
+                      Hapus Semua Denah Ruang?
+                    </h3>
+                    <p className="text-xs text-[#64748B]">
+                      Seluruh {rooms.length} ruang pada tampilan Denah Ruang akan dikosongkan.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteModal(null)}
+                  className="w-8 h-8 rounded-lg hover:bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] leading-relaxed">
+                Seluruh daftar pembagian ruang, kotak denah ruang, dan lembar denah tempat duduk
+                1:1mm akan dikosongkan serta disinkronkan ke Cloud. Data peserta ujian tidak ikut
+                terhapus dan ruang dapat dipulihkan kapan saja melalui{' '}
+                <strong>Reset Ulang Denah Ruang</strong>.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDeleteModal(null)}
+                  className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const count = rooms.length;
+                    handleExcludeRooms(rooms);
+                    setDeleteModal(null);
+                    setTablePage(1);
+                    flashNotice(`Seluruh ${count} ruang berhasil dihapus dari Denah Ruang.`);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold shadow-xs"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Ya, Hapus Semua ({rooms.length})
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Konfirmasi Reset Ulang Denah Ruang */}
+      {deleteModal?.type === 'confirmResetDefaults' && (
+        <div
+          className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-[#EEF2F7] pb-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#EFF6FF] text-[#1D4ED8] flex items-center justify-center shrink-0">
+                    <RotateCcw className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-[#0F295C]">
+                      Reset Ulang Denah Ruang?
+                    </h3>
+                    <p className="text-xs text-[#64748B]">
+                      Pulihkan seluruh ruang &amp; pengaturan tata letak ke bawaan.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteModal(null)}
+                  className="w-8 h-8 rounded-lg hover:bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-xs text-[#1E3A8A] leading-relaxed">
+                Seluruh ruang yang sebelumnya dihapus akan ditampilkan kembali, perubahan kapasitas
+                serta pengawas per ruang akan dikembalikan ke standar bawaan, dan tata letak denah
+                direset ulang secara otomatis.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDeleteModal(null)}
+                  className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleResetAllRooms();
+                    setDeleteModal(null);
+                    flashNotice(
+                      'Denah ruang & pengaturan tata letak berhasil direset ulang ke bawaan.',
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold shadow-xs"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Ya, Reset Ulang Denah
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

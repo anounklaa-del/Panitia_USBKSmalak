@@ -39,15 +39,19 @@ import type {
   ProctorRecord,
   ProctorStatus,
 } from '../data/proctorData';
+import type { TeacherRecord } from '../data/teacherData';
 import type { MainWorkspaceTab } from '../types/prepress';
 import { compareNumericStrings, normalizeRoomLabel } from '../utils/deskStickerBuilder';
 import {
   areMatricesEqual,
   describeMatrixSession,
+  doesTeacherSubjectClashWithExam,
   getProctorDutyList,
+  isTeacherEligibleForProctor,
   matchSubjectsForSlot,
   PROCTOR_MATRIX_STORAGE_KEY,
   PROCTORS_STORAGE_KEY,
+  resequenceMatrixFromSlot,
   type ProctorDutyItem,
 } from '../utils/proctorStore';
 import {
@@ -61,6 +65,7 @@ import type { ProctorPrintMode } from './ProctorRosterPrintRenderer';
 
 interface ProctorManagerProps {
   proctors: ProctorRecord[];
+  teachers: TeacherRecord[];
   matrix: ProctorMatrixSession[];
   schedulesMap: Record<string, ScheduleRow[]>;
   scheduleEntries: ExamScheduleEntry[];
@@ -70,9 +75,17 @@ interface ProctorManagerProps {
   onUpdateProctor: (id: string, updated: ProctorRecord) => void;
   onToggleProctorStatus: (id: string, nextStatus: ProctorStatus) => void;
   onDeleteProctor: (id: string) => void;
-  onUpdateMatrixSlot: (sessionId: string, roomIdx: number, proctorCode: number | null) => void;
+  onUpdateMatrixSlot: (
+    sessionId: string,
+    roomIdx: number,
+    proctorCode: number | null,
+    autoContinue?: boolean,
+  ) => void;
   onUpdateMatrix: (nextMatrix: ProctorMatrixSession[]) => void;
-  onResyncFromSchedule: () => void;
+  onResyncFromSchedule: (options?: {
+    avoidSubjectClash?: boolean;
+    realignCodesToTeacherOrder?: boolean;
+  }) => void;
   onResetAll: () => void;
   onPrintProctors: (opts: {
     mode: ProctorPrintMode;
@@ -147,6 +160,7 @@ const WEEKDAY_HEADERS = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'];
 
 export const ProctorManager: React.FC<ProctorManagerProps> = ({
   proctors,
+  teachers,
   matrix,
   schedulesMap,
   scheduleEntries,
@@ -178,6 +192,7 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
   const [replaceFromCode, setReplaceFromCode] = useState<number>(1);
   const [replaceToCode, setReplaceToCode] = useState<string>('');
   const [bulkScope, setBulkScope] = useState<'all' | 'filtered'>('all');
+  const [autoContinueSequence, setAutoContinueSequence] = useState(true);
 
   useEffect(() => {
     setDraftMatrix(matrix);
@@ -213,6 +228,59 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
     return map;
   }, [proctors]);
 
+  const teacherLookup = useMemo(() => {
+    const byId = new Map<string, TeacherRecord>();
+    const byName = new Map<string, TeacherRecord>();
+    for (const t of teachers) {
+      byId.set(t.id, t);
+      const norm = t.nama.toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (norm) byName.set(norm, t);
+    }
+    return { byId, byName };
+  }, [teachers]);
+
+  const getTeacherForProctor = useMemo(() => {
+    return (p: ProctorRecord | undefined): TeacherRecord | undefined => {
+      if (!p) return undefined;
+      if (p.teacherId && teacherLookup.byId.has(p.teacherId)) {
+        return teacherLookup.byId.get(p.teacherId);
+      }
+      const norm = p.nama.toLowerCase().replace(/[^a-z0-9]/g, '');
+      return teacherLookup.byName.get(norm);
+    };
+  }, [teacherLookup]);
+
+  const syncOverview = useMemo(() => {
+    const activeTeachers = teachers.filter((t) => t.status === 'Aktif').length;
+    const activeSchedules = scheduleEntries.filter((e) => e.status === 'Aktif').length;
+    const clashKeys = new Set<string>();
+    for (const sess of matrix) {
+      sess.rooms.forEach((code, rIdx) => {
+        if (code === null || code === undefined) return;
+        const p = proctorByCode.get(code);
+        const teacherSubj = getTeacherForProctor(p)?.mataPelajaran ?? p?.mataPelajaran;
+        if (!teacherSubj) return;
+        const roomMatch = matchSubjectsForSlot(
+          sess.date,
+          sess.time,
+          schedulesMap,
+          rIdx + 1,
+          students,
+        );
+        if (doesTeacherSubjectClashWithExam(teacherSubj, roomMatch.subjects)) {
+          clashKeys.add(`${sess.id}:${rIdx}`);
+        }
+      });
+    }
+    return {
+      totalTeachers: teachers.length,
+      activeTeachers,
+      activeSchedules,
+      subjectClashKeys: clashKeys,
+      subjectClashCount: clashKeys.size,
+    };
+  }, [teachers, scheduleEntries, matrix, proctorByCode, getTeacherForProctor, schedulesMap, students]);
+
   // Unique exam days from matrix (strictly chronological & sequentially numbered 1..N)
   const examDays = useMemo(() => {
     const map = new Map<string, { date: string; shortDate: string }>();
@@ -244,11 +312,17 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
       if (statusFilter && p.status !== statusFilter) return false;
 
       if (q) {
+        const teacher = getTeacherForProctor(p);
+        const nipVal = (teacher?.nip && teacher.nip !== '-' ? teacher.nip : p.nip) ?? '';
+        const mapelVal = teacher?.mataPelajaran || p.mataPelajaran || '';
         const hit =
           p.nama.toLowerCase().includes(q) ||
           String(p.code).includes(q) ||
           `kode ${p.code}`.includes(q) ||
-          (p.nip ?? '').toLowerCase().includes(q);
+          `kode ${String(p.code).padStart(2, '0')}`.includes(q) ||
+          nipVal.toLowerCase().includes(q) ||
+          mapelVal.toLowerCase().includes(q) ||
+          (teacher ? `guru #${teacher.noUrut} ${teacher.jabatan}`.toLowerCase().includes(q) : false);
         if (!hit) return false;
       }
 
@@ -265,7 +339,17 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
       }
       return true;
     });
-  }, [sortedProctors, searchQuery, statusFilter, selectedDayIso, selectedRoomNo, matrix, schedulesMap, students]);
+  }, [
+    sortedProctors,
+    searchQuery,
+    statusFilter,
+    selectedDayIso,
+    selectedRoomNo,
+    matrix,
+    schedulesMap,
+    students,
+    getTeacherForProctor,
+  ]);
 
   const totalPages = Math.max(1, Math.ceil(filteredProctors.length / PAGE_SIZE));
   const safePage = Math.min(currentPage, totalPages);
@@ -455,6 +539,25 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
   }, [draftMatrix, matrix, getSessionRoomActiveFlags]);
 
   const handleUpdateDraftCell = (sessionId: string, roomIdx: number, proctorCode: number | null) => {
+    if (autoContinueSequence) {
+      const result = resequenceMatrixFromSlot(
+        draftMatrix,
+        proctors,
+        sessionId,
+        roomIdx,
+        proctorCode,
+      );
+      setDraftMatrix(result.matrix);
+      if (result.updatedFollowingCount > 0) {
+        flashNotice(
+          proctorCode === null
+            ? `Sel dikosongkan dan ${result.updatedFollowingCount} kolom berikutnya otomatis melanjutkan urutan kode.`
+            : `Kode ${String(proctorCode).padStart(2, '0')} dipilih dan ${result.updatedFollowingCount} kolom berikutnya otomatis melanjutkan angka selanjutnya.`,
+        );
+      }
+      return;
+    }
+
     setDraftMatrix((prev) =>
       prev.map((sess) => {
         if (sess.id !== sessionId) return sess;
@@ -584,11 +687,23 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
   };
 
   const handleClearSessionRoomsInDraft = (sessionId: string) => {
-    setDraftMatrix((prev) =>
-      prev.map((sess) =>
-        sess.id === sessionId ? { ...sess, rooms: Array(10).fill(null) } : sess,
-      ),
+    const cleared = draftMatrix.map((sess) =>
+      sess.id === sessionId ? { ...sess, rooms: Array(10).fill(null) } : sess,
     );
+    if (autoContinueSequence) {
+      const result = resequenceMatrixFromSlot(cleared, proctors, sessionId, 9, null, {
+        forceResequence: true,
+      });
+      setDraftMatrix(result.matrix);
+      flashNotice(
+        result.updatedFollowingCount > 0
+          ? `Slot sesi dikosongkan dan ${result.updatedFollowingCount} kolom sesi berikutnya otomatis melanjutkan urutan kode.`
+          : 'Slot pengawas pada sesi tersebut dikosongkan di draft.',
+      );
+      return;
+    }
+
+    setDraftMatrix(cleared);
     flashNotice('Slot pengawas pada sesi tersebut dikosongkan di draft.');
   };
 
@@ -931,9 +1046,12 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                   )}
                 </button>
               </div>
-              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[10.5px] font-semibold text-[#047857]">
+              <span
+                title="Daftar pengawas & matriks otomatis tersinkron dengan Data Guru dan Jadwal Ulangan aktif"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#ECFDF5] border border-[#A7F3D0] text-[10.5px] font-semibold text-[#047857]"
+              >
                 <RefreshCw className="w-3 h-3" />
-                Tersinkron ke Jadwal Ulangan
+                Sinkron: Data Guru ({syncOverview.totalTeachers}) &amp; Jadwal ({syncOverview.activeSchedules})
               </span>
             </div>
 
@@ -943,14 +1061,14 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                 onClick={() => {
                   onResyncFromSchedule();
                   flashNotice(
-                    'Matriks pengawas disusun ulang & disinkronkan persis dengan Jadwal Ulangan serta ruang siswa aktif.',
+                    'Daftar pengawas & matriks disinkronkan ulang dengan Data Guru, Jadwal Ulangan, dan pembagian ruang terbaru.',
                   );
                 }}
-                title="Susun ulang rotasi pengawas secara merata mengikuti Jadwal Ulangan & pembagian ruang terbaru"
+                title="Sinkronkan ulang daftar guru pengawas & matriks rotasi mengikuti Data Guru, Jadwal Ulangan, dan pembagian ruang terbaru"
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#BAE6FD] bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#0369A1] text-[11px] font-semibold transition-colors"
               >
                 <RefreshCw className="w-3 h-3" />
-                Sinkron Ulang Jadwal
+                Sinkron Guru &amp; Jadwal
               </button>
               {isCustomized && (
                 <button
@@ -1068,6 +1186,46 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
 
           {viewMode === 'list' ? (
             <>
+              <div className="px-5 py-2.5 bg-[#F0F7FF] border-b border-[#D8E4F3] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="text-[#1E3A8A]">
+                  Menampilkan <strong>{proctors.length} Pengawas</strong> dari{' '}
+                  <strong>{teachers.length} Data Guru</strong>
+                  {teachers.filter((t) => !isTeacherEligibleForProctor(t)).length > 0 && (
+                    <span className="text-[#475569]">
+                      {' '}
+                      ({teachers.filter((t) => !isTeacherEligibleForProctor(t)).length}{' '}
+                      Kepsek/Panitia berstatus Non-Pengawas di Data Guru)
+                    </span>
+                  )}
+                  .
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('teachers')}
+                    className="px-2.5 py-1 rounded-md bg-white border border-[#BFDBFE] hover:bg-[#DBEAFE] text-[#1D4ED8] font-bold transition-colors"
+                  >
+                    Kelola di Data Guru
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onResyncFromSchedule({
+                        realignCodesToTeacherOrder: true,
+                        avoidSubjectClash: true,
+                      });
+                      flashNotice(
+                        'Kode Pengawas 01–N dan matriks disusun ulang sesuai urutan Data Guru & bebas bentrok mapel.',
+                      );
+                    }}
+                    title="Urutkan ulang Kode Pengawas 01..N mengikuti urutan Data Guru dan susun ulang matriks bebas bentrok mapel"
+                    className="px-2.5 py-1 rounded-md bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-bold shadow-2xs transition-colors"
+                  >
+                    Samakan Kode 01–N sesuai Data Guru
+                  </button>
+                </div>
+              </div>
+
               {/* 8-Column Proctor Roster Table matching Image 1 */}
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
@@ -1086,10 +1244,23 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                   <tbody className="divide-y divide-[#EEF2F7]">
                     {pagedProctors.map((p) => {
                       const summary = summarizeRowDuties(p.code);
+                      const teacher = getTeacherForProctor(p);
+                      const teacherMapel = teacher?.mataPelajaran || p.mataPelajaran || summary.subjectSummary;
+                      const displayNip =
+                        teacher?.nip && teacher.nip !== '-'
+                          ? teacher.nip
+                          : p.nip || `KODE-${String(p.code).padStart(2, '0')}`;
                       return (
                         <tr key={p.id} className="hover:bg-[#F7FAFF] transition-colors">
-                          <td className="py-2.5 px-3 text-center font-mono font-bold text-[#1D4ED8] tabular-nums">
-                            {String(p.code).padStart(2, '0')}
+                          <td className="py-2.5 px-3 text-center font-mono tabular-nums">
+                            <div className="font-bold text-[#1D4ED8]">
+                              {String(p.code).padStart(2, '0')}
+                            </div>
+                            {teacher && (
+                              <div className="text-[9.5px] text-[#64748B] font-normal">
+                                Guru #{teacher.noUrut}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3">
                             <div className="flex items-center gap-2.5">
@@ -1103,18 +1274,26 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                                 <div className="font-bold text-[#0F295C]">{p.nama}</div>
                                 <div className="text-[10.5px] text-[#64748B]">
                                   {summary.totalShifts} sesi mengawas
+                                  {teacher ? ` · ${teacher.statusKepegawaian}` : ''}
                                 </div>
                               </div>
                             </div>
                           </td>
                           <td className="py-2.5 px-3 font-mono text-[11.5px] text-[#334155] whitespace-nowrap">
-                            {p.nip ? p.nip : `KODE-${String(p.code).padStart(2, '0')}`}
+                            {displayNip}
                           </td>
                           <td
-                            className="py-2.5 px-3 text-[#1E293B] font-medium truncate max-w-[180px]"
-                            title={summary.subjectTooltip}
+                            className="py-2.5 px-3 text-[#1E293B] font-medium max-w-[190px]"
+                            title={`Mapel Data Guru: ${teacherMapel}\nMapel Ujian Diawasi: ${summary.subjectTooltip || 'Sesuai Jadwal PAS'}`}
                           >
-                            {summary.subjectSummary}
+                            <div className="truncate font-semibold text-[#0F295C]">
+                              {teacherMapel}
+                            </div>
+                            {teacher && (
+                              <div className="text-[10px] text-[#64748B] truncate">
+                                {teacher.jabatan}
+                              </div>
+                            )}
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap text-[#334155]">
                             PAS Sem. 1
@@ -1250,15 +1429,68 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
             /* MATRIKS TUGAS PENGAWAS + KETERANGAN (Matching Images 2 & 3) */
             <div className="p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl px-3.5 py-2.5 text-xs">
-                <div>
-                  <span className="font-bold text-[#0F295C]">
-                    Matriks Kode Pengawas PAS Semester 1 ({academicYear})
-                  </span>
-                  <span className="ml-2 text-[#64748B]">
-                    Klik sel angka untuk mengganti kode pengawas ruang, atau gunakan menu Edit Matriks Tugas untuk edit massal.
-                  </span>
+                <div className="space-y-1">
+                  <div>
+                    <span className="font-bold text-[#0F295C]">
+                      Matriks Kode Pengawas PAS Semester 1 ({academicYear})
+                    </span>
+                    <span className="ml-2 text-[#64748B]">
+                      Klik sel angka untuk mengganti kode pengawas ruang, atau gunakan menu Edit Matriks Tugas untuk edit massal.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab('teachers')}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-[#CBD5E1] hover:border-[#2563EB] text-[#0F295C] font-semibold transition-colors"
+                    >
+                      <Users className="w-3 h-3 text-[#1D4ED8]" />
+                      Data Guru: {syncOverview.activeTeachers} aktif / {syncOverview.totalTeachers} total
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigateTab('schedule')}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-[#CBD5E1] hover:border-[#2563EB] text-[#0F295C] font-semibold transition-colors"
+                    >
+                      <CalendarCheck className="w-3 h-3 text-[#059669]" />
+                      Jadwal Ulangan: {syncOverview.activeSchedules} entri aktif ({matrix.length} sesi)
+                    </button>
+                    {syncOverview.subjectClashCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onResyncFromSchedule({ avoidSubjectClash: true });
+                          flashNotice(
+                            'Matriks disusun ulang sesuai Data Guru & Jadwal Ulangan dengan menghindari guru mengawas mata pelajarannya sendiri.',
+                          );
+                        }}
+                        title="Klik untuk menyusun ulang matriks agar pengawas tidak mengawas mata pelajaran yang diampunya"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FFFBEB] border border-[#F59E0B]/50 hover:bg-[#FEF3C7] text-[#92400E] font-semibold transition-colors"
+                      >
+                        <AlertTriangle className="w-3 h-3 text-[#D97706]" />
+                        {syncOverview.subjectClashCount} sel mapel guru = ujian · Susun Anti-Bentrok Mapel
+                      </button>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ECFDF5] border border-[#A7F3D0] text-[#047857] font-semibold">
+                        <CheckCircle2 className="w-3 h-3" />
+                        Bebas Bentrok Mapel Guru
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
+                  <label
+                    title="Saat aktif, menghapus atau mengganti kode di satu kolom akan otomatis melanjutkan angka kode pengawas pada kolom & sesi berikutnya"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F295C] text-[11px] font-semibold cursor-pointer select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={autoContinueSequence}
+                      onChange={(e) => setAutoContinueSequence(e.target.checked)}
+                      className="rounded border-[#94A3B8] text-[#1D4ED8] focus:ring-[#2563EB]"
+                    />
+                    <span>Lanjutkan Angka Otomatis</span>
+                  </label>
                   {highlightedCode !== null && (
                     <button
                       type="button"
@@ -1359,6 +1591,10 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                               const isHighlighted =
                                 highlightedCode !== null && code === highlightedCode;
                               const pInfo = code !== null ? proctorByCode.get(code) : undefined;
+                              const tInfo = getTeacherForProctor(pInfo);
+                              const teacherMapel = tInfo?.mataPelajaran || pInfo?.mataPelajaran;
+                              const hasSubjectClash =
+                                code !== null && syncOverview.subjectClashKeys.has(`${sess.id}:${rIdx}`);
                               return code === null ? (
                                 <td
                                   key={rIdx}
@@ -1379,8 +1615,8 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                                         roomIdx: rIdx,
                                       })
                                     }
-                                    title={`Ruang ${String(rIdx + 1).padStart(2, '0')} · ${sess.date} (${sess.time})\n${meta.summaryLabel}\nKode ${code}: ${pInfo?.nama ?? 'Belum terdaftar'}`}
-                                    className={`w-full py-1 px-1 font-mono font-bold transition-colors ${
+                                    title={`Ruang ${String(rIdx + 1).padStart(2, '0')} · ${sess.date} (${sess.time})\nJadwal: ${meta.summaryLabel}\nKode ${code}: ${pInfo?.nama ?? 'Belum terdaftar'}${teacherMapel ? `\nMapel Guru: ${teacherMapel}` : ''}${hasSubjectClash ? '\n[PERHATIAN: Mapel guru sama dengan mapel ujian ruang ini]' : ''}`}
+                                    className={`relative w-full py-1 px-1 font-mono font-bold transition-colors ${
                                       isHighlighted
                                         ? 'bg-[#2563EB] text-white ring-2 ring-inset ring-[#FACC15]'
                                         : roomFilterActive
@@ -1389,6 +1625,12 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                                     }`}
                                   >
                                     {code}
+                                    {hasSubjectClash && !isHighlighted && (
+                                      <span
+                                        className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-[#F59E0B]"
+                                        aria-hidden="true"
+                                      />
+                                    )}
                                   </button>
                                 </td>
                               );
@@ -1405,7 +1647,7 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
               <div className="rounded-xl border border-[#DCE5F2] bg-[#F8FAFC] p-4">
                 <div className="flex items-center justify-between gap-2 mb-2.5">
                   <h3 className="font-display font-bold text-sm text-[#0F295C]">
-                    Keterangan Kode Pengawas (1 – {sortedProctors.length})
+                    Keterangan Kode Pengawas (1 – {sortedProctors.length}) · Tersinkron Data Guru
                   </h3>
                   <span className="text-[11px] text-[#64748B]">
                     Klik nama untuk menyorot posisi pada matriks
@@ -1414,6 +1656,8 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-x-4 gap-y-1 text-xs">
                   {sortedProctors.map((p) => {
                     const active = highlightedCode === p.code;
+                    const tInfo = getTeacherForProctor(p);
+                    const mapel = tInfo?.mataPelajaran || p.mataPelajaran;
                     return (
                       <button
                         key={p.id}
@@ -1421,10 +1665,13 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                         onClick={() =>
                           setHighlightedCode((prev) => (prev === p.code ? null : p.code))
                         }
+                        title={mapel ? `${p.nama} — ${mapel} (${p.status})` : p.nama}
                         className={`flex items-center gap-2 px-2 py-1 rounded-lg text-left transition-colors ${
                           active
                             ? 'bg-[#2563EB] text-white font-bold shadow-2xs'
-                            : 'hover:bg-white text-[#1E293B]'
+                            : p.status !== 'Aktif'
+                              ? 'hover:bg-white text-[#94A3B8]'
+                              : 'hover:bg-white text-[#1E293B]'
                         }`}
                       >
                         <span
@@ -1434,7 +1681,16 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                         >
                           {p.code}.
                         </span>
-                        <span className="truncate">{p.nama}</span>
+                        <span className="truncate flex-1">{p.nama}</span>
+                        {mapel && (
+                          <span
+                            className={`text-[10px] truncate max-w-[92px] shrink-0 ${
+                              active ? 'text-[#DCE8FF]' : 'text-[#64748B]'
+                            }`}
+                          >
+                            {mapel}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -1545,6 +1801,18 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                         Hari Terfilter
                       </button>
                     </div>
+                    <label
+                      title="Saat aktif, menghapus atau mengganti kode di satu kolom otomatis melanjutkan angka kode pengawas pada kolom & sesi berikutnya"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F295C] text-[11px] font-semibold cursor-pointer select-none"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={autoContinueSequence}
+                        onChange={(e) => setAutoContinueSequence(e.target.checked)}
+                        className="rounded border-[#94A3B8] text-[#1D4ED8] focus:ring-[#2563EB]"
+                      />
+                      <span>Lanjutkan Angka Otomatis</span>
+                    </label>
                     <button
                       type="button"
                       onClick={() => handleAutoFillEmptyInDraft()}
@@ -1552,6 +1820,20 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                     >
                       <Sparkles className="w-3.5 h-3.5" />
                       Isi Otomatis Ruang Kosong
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onResyncFromSchedule({ avoidSubjectClash: true });
+                        flashNotice(
+                          'Matriks disusun ulang sesuai Data Guru & Jadwal Ulangan tanpa bentrok mapel guru.',
+                        );
+                      }}
+                      title="Susun ulang otomatis mengikuti Data Guru & Jadwal Ulangan serta menghindari guru mengawas mapel sendiri"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] hover:bg-[#D1FAE5] text-[#047857] text-[11px] font-bold"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Susun Anti-Bentrok Mapel
                     </button>
                   </div>
                 </div>
@@ -1839,12 +2121,17 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                                       <option value="">
                                         — Kosongkan (Blok Hitam)
                                       </option>
-                                      {sortedProctors.map((p) => (
+                                    {sortedProctors.map((p) => {
+                                      const tInfo = getTeacherForProctor(p);
+                                      const mapel = tInfo?.mataPelajaran || p.mataPelajaran;
+                                      return (
                                         <option key={p.id} value={String(p.code)}>
                                           {String(p.code).padStart(2, '0')} — {p.nama}
-                                          {p.status !== 'Aktif' ? ' (Tidak Aktif)' : ''}
+                                          {mapel ? ` (${mapel})` : ''}
+                                          {p.status !== 'Aktif' ? ' [Tidak Aktif]' : ''}
                                         </option>
-                                      ))}
+                                      );
+                                    })}
                                     </select>
                                   </div>
                                 </td>
@@ -2185,115 +2472,165 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
       )}
 
       {/* DETAIL MODAL: Personal 9-Day Schedule for Proctor */}
-      {modal?.type === 'detail' && (
-        <div
-          className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-2xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-[#E2E8F0] flex items-center justify-between bg-[#F8FAFC] shrink-0">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-full overflow-hidden ring-2 ring-[#BFDBFE] bg-white">
-                  <CommitteeAvatar variant={modal.proctor.avatarVariant} className="w-full h-full" />
+      {modal?.type === 'detail' &&
+        (() => {
+          const liveProctor =
+            proctors.find((p) => p.code === modal.proctor.code) ?? modal.proctor;
+          const liveDuties = fullDutiesByCode.get(liveProctor.code) ?? [];
+          return (
+            <div
+              className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+            >
+              <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-4xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-[#E2E8F0] flex items-center justify-between bg-[#F8FAFC] shrink-0">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-full overflow-hidden ring-2 ring-[#BFDBFE] bg-white">
+                      <CommitteeAvatar variant={liveProctor.avatarVariant} className="w-full h-full" />
+                    </div>
+                    <div>
+                      <h3 className="font-display font-bold text-base text-[#0F295C]">
+                        Kode {String(liveProctor.code).padStart(2, '0')} — {liveProctor.nama}
+                      </h3>
+                      <p className="text-[11px] text-[#64748B]">
+                        Rincian &amp; edit manual jadwal mengawas di Ruang 01 – 10 ({liveDuties.length} sesi)
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setModal(null)}
+                    className="w-8 h-8 rounded-lg hover:bg-[#E2E8F0] text-[#475569] flex items-center justify-center"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
-                <div>
-                  <h3 className="font-display font-bold text-base text-[#0F295C]">
-                    Kode {String(modal.proctor.code).padStart(2, '0')} — {modal.proctor.nama}
-                  </h3>
-                  <p className="text-[11px] text-[#64748B]">
-                    Rincian jadwal mengawas di Ruang 01 – 10 ({fullDutiesByCode.get(modal.proctor.code)?.length ?? 0} sesi)
+
+                <div className="p-5 overflow-y-auto flex-1 text-xs space-y-3">
+                  <p className="text-[11px] text-[#475569]">
+                    Ganti pengawas pada kolom <strong className="text-[#0F295C]">Ganti Pengawas</strong> jika ada pengawas pengganti untuk sesi tertentu (hanya mengubah ruang &amp; jam tersebut tanpa menggeser sesi lain).
                   </p>
+                  {liveDuties.length === 0 ? (
+                    <div className="py-10 text-center text-[#64748B]">
+                      Pengawas ini belum memiliki sesi tugas pada matriks.
+                    </div>
+                  ) : (
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-[#EEF4FC] text-[#0F295C] font-bold">
+                          <th className="py-2 px-2 text-center border border-[#DCE5F2] w-10">No</th>
+                          <th className="py-2 px-2 text-center border border-[#DCE5F2]">Hari</th>
+                          <th className="py-2 px-2.5 text-left border border-[#DCE5F2]">Tanggal</th>
+                          <th className="py-2 px-2.5 text-center border border-[#DCE5F2]">Pukul (WITA)</th>
+                          <th className="py-2 px-2.5 text-center border border-[#DCE5F2]">Ruang</th>
+                          <th className="py-2 px-2.5 text-left border border-[#DCE5F2]">Mata Pelajaran</th>
+                          <th className="py-2 px-2.5 text-left border border-[#DCE5F2] min-w-[215px]">
+                            Ganti Pengawas (Manual)
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="tabular-nums">
+                        {liveDuties.map((d, idx) => {
+                          const sessObj = matrix.find((m) => m.id === d.sessionId);
+                          const busyMap = new Map<number, number>();
+                          sessObj?.rooms.forEach((c, rI) => {
+                            if (c !== null && c !== undefined && !busyMap.has(c)) {
+                              busyMap.set(c, rI + 1);
+                            }
+                          });
+                          return (
+                            <tr key={`${d.sessionId}-${d.roomNo}-${idx}`} className="hover:bg-[#F8FAFC]">
+                              <td className="py-1.5 px-2 text-center border border-[#E2E8F0] font-mono text-[#475569]">
+                                {idx + 1}
+                              </td>
+                              <td className="py-1.5 px-2 text-center border border-[#E2E8F0] font-semibold">
+                                #{d.dayNo}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-[#E2E8F0] font-medium">
+                                {d.date}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-center border border-[#E2E8F0] font-mono whitespace-nowrap">
+                                Jam {d.jamKe} · {d.time}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-center border border-[#E2E8F0] font-mono font-bold text-[#1D4ED8]">
+                                {d.roomLabel}
+                              </td>
+                              <td className="py-1.5 px-2.5 border border-[#E2E8F0] text-[#334155]">
+                                <div>
+                                  {d.subjects.length > 0 ? d.subjects.join(', ') : 'Sesuai Jadwal Ruang'}
+                                </div>
+                                {d.classes.length > 0 && (
+                                  <div className="text-[10px] text-[#64748B]">
+                                    Kelas: {d.classes.join(', ')}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-1.5 px-2 border border-[#E2E8F0]">
+                                <select
+                                  value={String(liveProctor.code)}
+                                  aria-label={`Ganti pengawas ${d.roomLabel} ${d.date} ${d.time}`}
+                                  onChange={(e) => {
+                                    const nextCode = e.target.value ? Number(e.target.value) : null;
+                                    if (nextCode === liveProctor.code) return;
+                                    onUpdateMatrixSlot(d.sessionId, d.roomNo - 1, nextCode, false);
+                                    const targetName =
+                                      nextCode !== null
+                                        ? `${String(nextCode).padStart(2, '0')} (${proctorByCode.get(nextCode)?.nama ?? 'Pengawas'})`
+                                        : 'Kosong';
+                                    flashNotice(
+                                      `Hari ${d.dayNo} ${d.roomLabel} (${d.time}) diganti dari ${liveProctor.nama} ke Kode ${targetName}.`,
+                                    );
+                                  }}
+                                  className="w-full px-2 py-1 rounded border border-[#CBD5E1] bg-white text-[11px] font-medium text-[#0F172A] focus:outline-none focus:border-[#2563EB]"
+                                >
+                                  <option value="">— Kosongkan Slot Ini</option>
+                                  {sortedProctors.map((cand) => {
+                                    const otherR = busyMap.get(cand.code);
+                                    const busyElsewhere = otherR !== undefined && otherR !== d.roomNo;
+                                    return (
+                                      <option key={cand.id} value={String(cand.code)}>
+                                        {String(cand.code).padStart(2, '0')} — {cand.nama}
+                                        {busyElsewhere
+                                          ? ` (Bentrok R.${String(otherR).padStart(2, '0')})`
+                                          : ''}
+                                      </option>
+                                    );
+                                  })}
+                                </select>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+
+                <div className="px-5 py-3 border-t border-[#E2E8F0] flex items-center justify-between bg-[#F8FAFC] shrink-0 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHighlightedCode(liveProctor.code);
+                      setViewMode('matrix');
+                      setModal(null);
+                    }}
+                    className="px-3.5 py-2 rounded-lg bg-[#EFF6FF] hover:bg-[#DBEAFE] border border-[#93C5FD] text-[#1D4ED8] font-bold"
+                  >
+                    Sorot di Matriks Tugas
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setModal(null)}
+                    className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white font-bold"
+                  >
+                    Tutup
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setModal(null)}
-                className="w-8 h-8 rounded-lg hover:bg-[#E2E8F0] text-[#475569] flex items-center justify-center"
-              >
-                <X className="w-4 h-4" />
-              </button>
             </div>
-
-            <div className="p-5 overflow-y-auto flex-1 text-xs">
-              {(fullDutiesByCode.get(modal.proctor.code) ?? []).length === 0 ? (
-                <div className="py-10 text-center text-[#64748B]">
-                  Pengawas ini belum memiliki sesi tugas pada matriks.
-                </div>
-              ) : (
-                <table className="w-full border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-[#EEF4FC] text-[#0F295C] font-bold">
-                      <th className="py-2 px-2 text-center border border-[#DCE5F2] w-10">No</th>
-                      <th className="py-2 px-2 text-center border border-[#DCE5F2]">Hari</th>
-                      <th className="py-2 px-2.5 text-left border border-[#DCE5F2]">Tanggal</th>
-                      <th className="py-2 px-2.5 text-center border border-[#DCE5F2]">Jam Ke</th>
-                      <th className="py-2 px-2.5 text-center border border-[#DCE5F2]">Pukul (WITA)</th>
-                      <th className="py-2 px-2.5 text-center border border-[#DCE5F2]">Ruang</th>
-                      <th className="py-2 px-2.5 text-left border border-[#DCE5F2]">Mata Pelajaran</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(fullDutiesByCode.get(modal.proctor.code) ?? []).map((d, idx) => (
-                      <tr key={`${d.sessionId}-${d.roomNo}-${idx}`} className="hover:bg-[#F8FAFC]">
-                        <td className="py-1.5 px-2 text-center border border-[#E2E8F0] font-mono text-[#475569]">
-                          {idx + 1}
-                        </td>
-                        <td className="py-1.5 px-2 text-center border border-[#E2E8F0] font-semibold">
-                          #{d.dayNo}
-                        </td>
-                        <td className="py-1.5 px-2.5 border border-[#E2E8F0] font-medium">
-                          {d.date}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-center border border-[#E2E8F0]">
-                          Jam {d.jamKe}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-center border border-[#E2E8F0] font-mono">
-                          {d.time}
-                        </td>
-                        <td className="py-1.5 px-2.5 text-center border border-[#E2E8F0] font-mono font-bold text-[#1D4ED8]">
-                          {d.roomLabel}
-                        </td>
-                        <td className="py-1.5 px-2.5 border border-[#E2E8F0] text-[#334155]">
-                          <div>
-                            {d.subjects.length > 0 ? d.subjects.join(', ') : 'Sesuai Jadwal Ruang'}
-                          </div>
-                          {d.classes.length > 0 && (
-                            <div className="text-[10px] text-[#64748B]">
-                              Kelas di ruang: {d.classes.join(', ')}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-
-            <div className="px-5 py-3 border-t border-[#E2E8F0] flex items-center justify-between bg-[#F8FAFC] shrink-0 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setHighlightedCode(modal.proctor.code);
-                  setViewMode('matrix');
-                  setModal(null);
-                }}
-                className="px-3.5 py-2 rounded-lg bg-[#EFF6FF] hover:bg-[#DBEAFE] border border-[#93C5FD] text-[#1D4ED8] font-bold"
-              >
-                Sorot di Matriks Tugas
-              </button>
-              <button
-                type="button"
-                onClick={() => setModal(null)}
-                className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white font-bold"
-              >
-                Tutup
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          );
+        })()}
 
       {/* MATRIX SLOT REASSIGN MODAL */}
       {modal?.type === 'matrixSlot' && (
@@ -2353,16 +2690,56 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
               })()}
 
               <div>
-                <label className="block font-bold text-[#0F295C] mb-1.5">
-                  Pilih Pengawas (Kode 1 – {sortedProctors.length})
-                </label>
+                <div className="space-y-2 mb-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="font-bold text-[#0F295C]">
+                      Pilih Pengawas (Kode 1 – {sortedProctors.length})
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#F1F5F9] border border-[#DCE5F2]">
+                    <button
+                      type="button"
+                      onClick={() => setAutoContinueSequence(false)}
+                      className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                        !autoContinueSequence
+                          ? 'bg-white text-[#0F295C] shadow-xs'
+                          : 'text-[#64748B] hover:text-[#0F295C]'
+                      }`}
+                    >
+                      Ganti 1 Sesi Saja (Pengganti)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAutoContinueSequence(true)}
+                      className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                        autoContinueSequence
+                          ? 'bg-white text-[#1D4ED8] shadow-xs'
+                          : 'text-[#64748B] hover:text-[#0F295C]'
+                      }`}
+                    >
+                      Lanjutkan Angka Otomatis
+                    </button>
+                  </div>
+                  <p className="text-[10.5px] text-[#64748B]">
+                    {autoContinueSequence
+                      ? 'Kolom dan sesi setelah sel ini akan otomatis melanjutkan urutan angka berikutnya.'
+                      : 'Hanya mengganti pengawas pada ruang & jam ini saja tanpa mengubah sel lainnya.'}
+                  </p>
+                </div>
                 <div className="max-h-60 overflow-y-auto border border-[#E2E8F0] rounded-xl divide-y divide-[#F1F5F9]">
                   <button
                     type="button"
                     onClick={() => {
-                      onUpdateMatrixSlot(modal.session.id, modal.roomIdx, null);
+                      onUpdateMatrixSlot(
+                        modal.session.id,
+                        modal.roomIdx,
+                        null,
+                        autoContinueSequence,
+                      );
                       flashNotice(
-                        `Ruang ${String(modal.roomIdx + 1).padStart(2, '0')} (${modal.session.time}) dikosongkan.`,
+                        autoContinueSequence
+                          ? `Ruang ${String(modal.roomIdx + 1).padStart(2, '0')} (${modal.session.time}) dikosongkan dan kolom berikutnya otomatis melanjutkan urutan kode.`
+                          : `Ruang ${String(modal.roomIdx + 1).padStart(2, '0')} (${modal.session.time}) dikosongkan.`,
                       );
                       setModal(null);
                     }}
@@ -2377,22 +2754,39 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                   </button>
                   {sortedProctors.map((p) => {
                     const current = modal.session.rooms[modal.roomIdx] === p.code;
+                    const tInfo = getTeacherForProctor(p);
+                    const mapel = tInfo?.mataPelajaran || p.mataPelajaran;
+                    const roomMatch = matchSubjectsForSlot(
+                      modal.session.date,
+                      modal.session.time,
+                      schedulesMap,
+                      modal.roomIdx + 1,
+                      students,
+                    );
+                    const mapelSame = doesTeacherSubjectClashWithExam(mapel, roomMatch.subjects);
                     return (
                       <button
                         key={p.id}
                         type="button"
                         onClick={() => {
-                          onUpdateMatrixSlot(modal.session.id, modal.roomIdx, p.code);
+                          onUpdateMatrixSlot(
+                            modal.session.id,
+                            modal.roomIdx,
+                            p.code,
+                            autoContinueSequence,
+                          );
                           flashNotice(
-                            `Ruang ${String(modal.roomIdx + 1).padStart(2, '0')} (${modal.session.time}) ditugaskan ke Kode ${p.code} (${p.nama}).`,
+                            autoContinueSequence
+                              ? `Ruang ${String(modal.roomIdx + 1).padStart(2, '0')} (${modal.session.time}) diubah ke Kode ${p.code} (${p.nama}) dan kolom berikutnya otomatis melanjutkan angka.`
+                              : `Ruang ${String(modal.roomIdx + 1).padStart(2, '0')} (${modal.session.time}) ditugaskan ke Kode ${p.code} (${p.nama}).`,
                           );
                           setModal(null);
                         }}
-                        className={`w-full px-3 py-2 text-left flex items-center justify-between hover:bg-[#EFF6FF] ${
+                        className={`w-full px-3 py-2 text-left flex items-center justify-between gap-2 hover:bg-[#EFF6FF] ${
                           current ? 'bg-[#2563EB] text-white font-bold' : 'text-[#0F172A]'
                         }`}
                       >
-                        <span>
+                        <span className="min-w-0">
                           <span
                             className={`font-mono font-bold mr-2 ${
                               current ? 'text-[#FACC15]' : 'text-[#1D4ED8]'
@@ -2400,16 +2794,32 @@ export const ProctorManager: React.FC<ProctorManagerProps> = ({
                           >
                             {String(p.code).padStart(2, '0')}.
                           </span>
-                          {p.nama}
+                          <span>{p.nama}</span>
+                          {mapel && (
+                            <span
+                              className={`ml-1.5 text-[10.5px] ${
+                                current ? 'text-[#DCE8FF]' : 'text-[#64748B]'
+                              }`}
+                            >
+                              · {mapel}
+                            </span>
+                          )}
                         </span>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded ${
-                            p.status === 'Aktif'
-                              ? 'bg-[#22C55E] text-white'
-                              : 'bg-[#F59E0B] text-white'
-                          }`}
-                        >
-                          {p.status}
+                        <span className="flex items-center gap-1 shrink-0">
+                          {mapelSame && (
+                            <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#92400E] border border-[#F59E0B]/40 font-semibold">
+                              Mapel Sama
+                            </span>
+                          )}
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded ${
+                              p.status === 'Aktif'
+                                ? 'bg-[#22C55E] text-white'
+                                : 'bg-[#F59E0B] text-white'
+                            }`}
+                          >
+                            {p.status}
+                          </span>
                         </span>
                       </button>
                     );

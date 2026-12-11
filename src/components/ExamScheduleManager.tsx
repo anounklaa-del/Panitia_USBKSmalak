@@ -1,10 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   CalendarCheck2,
   CalendarDays,
   Check,
   CheckCircle2,
+  CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -66,6 +69,7 @@ interface ExamScheduleManagerProps {
   onUpdateEntries: (updatedList: ExamScheduleEntry[]) => void;
   onToggleStatus: (entryIds: string[], nextStatus: ScheduleStatus) => void;
   onDeleteEntries: (entryIds: string[]) => void;
+  onClearAllEntries: () => void;
   onResetDefaults: () => void;
   onPrintSchedule: (opts: {
     mode: SchedulePrintMode;
@@ -135,6 +139,15 @@ type ActiveModal =
       title: string;
       subtitle: string;
       entryIds: string[];
+    }
+  | {
+      type: 'confirmDeleteAll';
+    }
+  | {
+      type: 'confirmResetDefaults';
+    }
+  | {
+      type: 'markDelete';
     };
 
 interface ScheduleFormState {
@@ -161,6 +174,7 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
   onUpdateEntries,
   onToggleStatus,
   onDeleteEntries,
+  onClearAllEntries,
   onResetDefaults,
   onPrintSchedule,
   onNavigateTab,
@@ -238,6 +252,11 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
   });
   const [formError, setFormError] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [manageMenuOpen, setManageMenuOpen] = useState(false);
+  const [selectedEntryIds, setSelectedEntryIds] = useState<Set<string>>(() => new Set());
+  const [markSearch, setMarkSearch] = useState('');
+  const [markSelectedIds, setMarkSelectedIds] = useState<Set<string>>(() => new Set());
+  const [markConfirmBulk, setMarkConfirmBulk] = useState(false);
 
   const flashNotice = (msg: string) => {
     setSyncNotice(msg);
@@ -418,6 +437,82 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
     const start = (safePage - 1) * PAGE_SIZE;
     return perClassEntries.slice(start, start + PAGE_SIZE);
   }, [perClassEntries, safePage]);
+
+  const validSelectedIds = useMemo(() => {
+    const valid = new Set(entries.map((e) => e.id));
+    const next = new Set<string>();
+    for (const id of selectedEntryIds) {
+      if (valid.has(id)) next.add(id);
+    }
+    return next;
+  }, [entries, selectedEntryIds]);
+
+  const pageEntryIds = useMemo(() => {
+    if (viewMode === 'combined') {
+      return [...new Set(pagedCombined.flatMap((r) => r.entryIds))];
+    }
+    if (viewMode === 'sessions') {
+      return pagedSessions.map((e) => e.id);
+    }
+    return pagedClassEntries.map((e) => e.id);
+  }, [viewMode, pagedCombined, pagedSessions, pagedClassEntries]);
+
+  const filteredEntryIds = useMemo(() => {
+    if (viewMode === 'combined') {
+      return [...new Set(filteredCombinedRows.flatMap((r) => r.entryIds))];
+    }
+    if (viewMode === 'sessions') {
+      return filteredSessionRows.map((e) => e.id);
+    }
+    return perClassEntries.map((e) => e.id);
+  }, [viewMode, filteredCombinedRows, filteredSessionRows, perClassEntries]);
+
+  const allPageChecked =
+    pageEntryIds.length > 0 && pageEntryIds.every((id) => validSelectedIds.has(id));
+
+  const toggleEntryIds = (ids: string[]) => {
+    if (ids.length === 0) return;
+    setSelectedEntryIds((prev) => {
+      const next = new Set(prev);
+      const everySelected = ids.every((id) => next.has(id));
+      if (everySelected) {
+        for (const id of ids) next.delete(id);
+      } else {
+        for (const id of ids) next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const markFilteredEntries = useMemo(() => {
+    const q = markSearch.trim().toLowerCase();
+    const sorted = [...entries].sort((a, b) => {
+      const da = parseIndonesianDate(a.date)?.getTime() ?? 0;
+      const db = parseIndonesianDate(b.date)?.getTime() ?? 0;
+      if (da !== db) return da - db;
+      const ta = parseStartMinutes(a.time);
+      const tb = parseStartMinutes(b.time);
+      if (ta !== tb) return ta - tb;
+      return a.subject.localeCompare(b.subject, 'id');
+    });
+    if (!q) return sorted;
+    return sorted.filter(
+      (e) =>
+        e.subject.toLowerCase().includes(q) ||
+        e.date.toLowerCase().includes(q) ||
+        e.kelasLabel.toLowerCase().includes(q) ||
+        e.time.toLowerCase().includes(q) ||
+        e.ruangLabel.toLowerCase().includes(q),
+    );
+  }, [entries, markSearch]);
+
+  const openMarkDeleteModal = () => {
+    setManageMenuOpen(false);
+    setMarkSearch('');
+    setMarkSelectedIds(new Set(validSelectedIds));
+    setMarkConfirmBulk(false);
+    setModal({ type: 'markDelete' });
+  };
 
   // Calendar exam dates lookup with count & status
   const examDateStatsMap = useMemo(() => {
@@ -984,13 +1079,11 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onResetDefaults();
-                    setSelectedDayIso('');
-                    setCurrentPage(1);
-                    flashNotice('Jadwal ulangan dikembalikan ke jadwal bawaan Paste November.');
+                    setManageMenuOpen(false);
+                    setModal({ type: 'confirmResetDefaults' });
                   }}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] hover:bg-[#EEF2F7] text-[#475569] text-[11px] font-semibold transition-colors"
-                  title="Kembalikan ke jadwal standar Paste November"
+                  title="Kembalikan jadwal ulangan ke pengaturan bawaan"
                 >
                   <RotateCcw className="w-3 h-3" />
                   Reset Bawaan
@@ -1101,8 +1194,8 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
               ))}
             </select>
 
-            {/* Action Buttons: Cetak Jadwal & + Tambah Jadwal */}
-            <div className="flex items-center gap-2 ml-auto">
+            {/* Action Buttons: Cetak Jadwal, Tambah Jadwal & Menu Reset / Hapus */}
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
               {viewMode === 'class' && (
                 <button
                   type="button"
@@ -1115,8 +1208,9 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
               )}
               <button
                 type="button"
+                disabled={totalFilteredCount === 0}
                 onClick={handlePrintActiveSchedule}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold shadow-xs transition-all active:scale-[0.98]"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 text-white text-xs font-semibold shadow-xs transition-all active:scale-[0.98]"
               >
                 <Printer className="w-3.5 h-3.5" />
                 Cetak Jadwal
@@ -1129,8 +1223,181 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
                 <Plus className="w-3.5 h-3.5" />
                 Tambah Jadwal
               </button>
+
+              {/* Dropdown Menu: Reset Ulang / Hapus yang Ditandai / Hapus Semua */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setManageMenuOpen((prev) => !prev)}
+                  aria-expanded={manageMenuOpen}
+                  aria-haspopup="menu"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-semibold shadow-xs transition-all active:scale-[0.98]"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Reset / Hapus
+                  {validSelectedIds.size > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-white text-[#DC2626] text-[10px] font-extrabold tabular-nums">
+                      {validSelectedIds.size}
+                    </span>
+                  )}
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                      manageMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {manageMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setManageMenuOpen(false)}
+                      aria-hidden="true"
+                    />
+                    <div
+                      role="menu"
+                      className="absolute right-0 mt-1.5 w-72 rounded-xl bg-white border border-[#DCE5F2] shadow-xl p-1.5 z-30 space-y-1"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={entries.length === 0}
+                        onClick={() => {
+                          if (validSelectedIds.size > 0) {
+                            const ids = [...validSelectedIds];
+                            setManageMenuOpen(false);
+                            setModal({
+                              type: 'confirmDelete',
+                              title: `Hapus ${ids.length} Sesi Jadwal yang Ditandai?`,
+                              subtitle:
+                                'Semua jadwal yang ditandai akan dihapus permanen dan langsung disinkronkan ke Kartu PAS, Pengawas, serta Cloud.',
+                              entryIds: ids,
+                            });
+                          } else {
+                            openMarkDeleteModal();
+                          }
+                        }}
+                        className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#FEF2F2] disabled:opacity-45 text-left transition-colors"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-[#FEE2E2] text-[#DC2626] flex items-center justify-center shrink-0 mt-0.5">
+                          <CheckSquare className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#0F172A]">
+                            Hapus yang Ditandai
+                            {validSelectedIds.size > 0 ? ` (${validSelectedIds.size})` : ''}
+                          </div>
+                          <div className="text-[11px] text-[#64748B] leading-snug">
+                            {validSelectedIds.size > 0
+                              ? `Hapus ${validSelectedIds.size} sesi jadwal yang sedang dicentang`
+                              : 'Pilih & centang jadwal ulangan tertentu untuk dihapus'}
+                          </div>
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={entries.length === 0}
+                        onClick={() => {
+                          setManageMenuOpen(false);
+                          setModal({ type: 'confirmDeleteAll' });
+                        }}
+                        className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#FEF2F2] disabled:opacity-45 text-left transition-colors"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-[#DC2626] text-white flex items-center justify-center shrink-0 mt-0.5">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#B91C1C]">Hapus Semua</div>
+                          <div className="text-[11px] text-[#64748B] leading-snug">
+                            Kosongkan seluruh {entries.length} sesi jadwal ulangan
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="border-t border-[#EEF2F7] my-0.5" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setManageMenuOpen(false);
+                          setModal({ type: 'confirmResetDefaults' });
+                        }}
+                        className="w-full flex items-start gap-2.5 px-3 py-2.5 rounded-lg hover:bg-[#EFF6FF] text-left transition-colors"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-[#DBEAFE] text-[#1D4ED8] flex items-center justify-center shrink-0 mt-0.5">
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-[#0F295C]">
+                            Reset Ulang Jadwal
+                          </div>
+                          <div className="text-[11px] text-[#64748B] leading-snug">
+                            Kembalikan ke jadwal standar PAS bawaan
+                          </div>
+                        </div>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
           </div>
+
+          {/* Selection Action Bar (muncul otomatis saat ada jadwal yang dicentang) */}
+          {validSelectedIds.size > 0 && (
+            <div className="px-5 py-2.5 bg-[#FEF2F2] border-b border-[#FECACA] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-[#991B1B]">
+                <CheckSquare className="w-4 h-4 text-[#DC2626] shrink-0" />
+                <span className="font-bold tabular-nums">
+                  {validSelectedIds.size} sesi jadwal ditandai
+                </span>
+                {filteredEntryIds.some((id) => !validSelectedIds.has(id)) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedEntryIds((prev) => {
+                        const next = new Set(prev);
+                        for (const id of filteredEntryIds) next.add(id);
+                        return next;
+                      })
+                    }
+                    className="px-2 py-0.5 rounded bg-white border border-[#FCA5A5] text-[#B91C1C] hover:bg-[#FEE2E2] text-[11px] font-semibold"
+                  >
+                    Tandai semua {filteredEntryIds.length} hasil tampil
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSelectedEntryIds(new Set())}
+                  className="px-2.5 py-1 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-[11px] font-semibold"
+                >
+                  Batal Pilihan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ids = [...validSelectedIds];
+                    setModal({
+                      type: 'confirmDelete',
+                      title: `Hapus ${ids.length} Sesi Jadwal yang Ditandai?`,
+                      subtitle:
+                        'Semua jadwal yang ditandai akan dihapus permanen dan langsung disinkronkan ke Kartu PAS, Pengawas, serta Cloud.',
+                      entryIds: ids,
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-[11px] font-bold shadow-2xs"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus yang Ditandai ({validSelectedIds.size})
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Active calendar/filter chip */}
           {(selectedDayIso || selectedClassFilter || searchQuery) && (
@@ -1165,11 +1432,22 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
             </div>
           )}
 
-          {/* 9-Column Table */}
+          {/* 10-Column Table (Checkbox + 9 Data Columns) */}
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-[#EEF4FC] text-[#0F295C] font-bold border-b border-[#D8E4F3]">
+                  <th className="py-2.5 px-2.5 text-center w-9">
+                    <input
+                      type="checkbox"
+                      checked={allPageChecked}
+                      disabled={pageEntryIds.length === 0}
+                      onChange={() => toggleEntryIds(pageEntryIds)}
+                      aria-label="Tandai semua jadwal pada halaman ini"
+                      title="Tandai semua baris pada halaman ini"
+                      className="accent-[#DC2626] cursor-pointer disabled:cursor-not-allowed"
+                    />
+                  </th>
                   <th className="py-2.5 px-3 text-center w-10">No</th>
                   <th className="py-2.5 px-3 min-w-[120px]">Hari / Tanggal</th>
                   <th className="py-2.5 px-3 min-w-[165px]">Mata Pelajaran</th>
@@ -1192,11 +1470,25 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
                       row.timeLabel,
                       row.pengawas,
                     );
+                    const isRowChecked =
+                      row.entryIds.length > 0 &&
+                      row.entryIds.every((id) => validSelectedIds.has(id));
                     return (
                       <tr
                         key={row.id}
-                        className="hover:bg-[#F7FAFF] transition-colors"
+                        className={`transition-colors ${
+                          isRowChecked ? 'bg-[#FEF2F2]/80 hover:bg-[#FEF2F2]' : 'hover:bg-[#F7FAFF]'
+                        }`}
                       >
+                        <td className="py-2.5 px-2.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isRowChecked}
+                            onChange={() => toggleEntryIds(row.entryIds)}
+                            aria-label={`Tandai jadwal ${row.subject}`}
+                            className="accent-[#DC2626] cursor-pointer"
+                          />
+                        </td>
                         <td className="py-2.5 px-3 text-center font-mono text-[#475569] tabular-nums">
                           {rowNo}
                         </td>
@@ -1330,8 +1622,23 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
                       entry.time,
                       entry.pengawas,
                     );
+                    const isRowChecked = validSelectedIds.has(entry.id);
                     return (
-                      <tr key={entry.id} className="hover:bg-[#F7FAFF] transition-colors">
+                      <tr
+                        key={entry.id}
+                        className={`transition-colors ${
+                          isRowChecked ? 'bg-[#FEF2F2]/80 hover:bg-[#FEF2F2]' : 'hover:bg-[#F7FAFF]'
+                        }`}
+                      >
+                        <td className="py-2.5 px-2.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isRowChecked}
+                            onChange={() => toggleEntryIds([entry.id])}
+                            aria-label={`Tandai sesi ${entry.subject}`}
+                            className="accent-[#DC2626] cursor-pointer"
+                          />
+                        </td>
                         <td className="py-2.5 px-3 text-center font-mono text-[#475569] tabular-nums">
                           {rowNo}
                         </td>
@@ -1446,8 +1753,23 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
                       entry.time,
                       entry.pengawas,
                     );
+                    const isRowChecked = validSelectedIds.has(entry.id);
                     return (
-                      <tr key={entry.id} className="hover:bg-[#F7FAFF] transition-colors">
+                      <tr
+                        key={entry.id}
+                        className={`transition-colors ${
+                          isRowChecked ? 'bg-[#FEF2F2]/80 hover:bg-[#FEF2F2]' : 'hover:bg-[#F7FAFF]'
+                        }`}
+                      >
+                        <td className="py-2.5 px-2.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={isRowChecked}
+                            onChange={() => toggleEntryIds([entry.id])}
+                            aria-label={`Tandai jadwal ${entry.subject}`}
+                            className="accent-[#DC2626] cursor-pointer"
+                          />
+                        </td>
                         <td className="py-2.5 px-3 text-center font-mono text-[#475569] tabular-nums">
                           {rowNo}
                         </td>
@@ -1551,21 +1873,52 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
 
                 {totalFilteredCount === 0 && (
                   <tr>
-                    <td colSpan={9} className="py-12 px-4 text-center text-[#64748B]">
-                      <div className="font-semibold text-[#1E293B] mb-1">
-                        Tidak ada jadwal ulangan yang cocok
-                      </div>
-                      <p className="text-xs mb-3">
-                        Coba ubah kata kunci pencarian atau tambah jadwal gabungan baru.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => openCreateModal('ALL')}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Tambah Jadwal Gabungan
-                      </button>
+                    <td colSpan={10} className="py-12 px-4 text-center text-[#64748B]">
+                      {entries.length === 0 ? (
+                        <>
+                          <div className="font-semibold text-[#1E293B] mb-1">
+                            Seluruh jadwal ulangan telah dikosongkan
+                          </div>
+                          <p className="text-xs mb-3">
+                            Tambahkan jadwal ulangan baru atau pulihkan kembali ke jadwal bawaan.
+                          </p>
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => openCreateModal('ALL')}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-semibold"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              Tambah Jadwal Baru
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setModal({ type: 'confirmResetDefaults' })}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              Reset Ulang Jadwal Bawaan
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="font-semibold text-[#1E293B] mb-1">
+                            Tidak ada jadwal ulangan yang cocok
+                          </div>
+                          <p className="text-xs mb-3">
+                            Coba ubah kata kunci pencarian atau tambah jadwal gabungan baru.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => openCreateModal('ALL')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#16A34A] text-white text-xs font-semibold"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Tambah Jadwal Gabungan
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 )}
@@ -2277,13 +2630,377 @@ export const ExamScheduleManager: React.FC<ExamScheduleManagerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    const removed = new Set(modal.entryIds);
                     onDeleteEntries(modal.entryIds);
-                    flashNotice('Jadwal dihapus & langsung tersinkron ke seluruh perangkat PAS.');
+                    setSelectedEntryIds((prev) => {
+                      const next = new Set(prev);
+                      for (const id of removed) next.delete(id);
+                      return next;
+                    });
+                    flashNotice(
+                      `${modal.entryIds.length} sesi jadwal dihapus & langsung tersinkron ke seluruh perangkat PAS.`,
+                    );
                     setModal(null);
                   }}
                   className="px-4 py-2 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-bold"
                 >
                   Ya, Hapus Jadwal
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MARK & DELETE MULTIPLE SCHEDULES CHECKLIST MODAL */}
+      {modal?.type === 'markDelete' && (() => {
+        const allMarkVisibleChecked =
+          markFilteredEntries.length > 0 &&
+          markFilteredEntries.every((e) => markSelectedIds.has(e.id));
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-[#E2E8F0] flex items-start justify-between gap-3 bg-[#F8FAFC]">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] flex items-center justify-center shrink-0">
+                    <CheckSquare className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-[#0F295C]">
+                      Tandai &amp; Hapus Jadwal Ulangan
+                    </h3>
+                    <p className="text-xs text-[#64748B]">
+                      Centang sesi jadwal yang ingin dihapus sekaligus atau hapus langsung per baris.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModal(null)}
+                  className="w-8 h-8 rounded-lg hover:bg-[#E2E8F0] text-[#475569] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-3 flex-1 overflow-hidden flex flex-col">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={markSearch}
+                      onChange={(e) => setMarkSearch(e.target.value)}
+                      placeholder="Cari mata pelajaran, tanggal, waktu, atau kelas..."
+                      className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-[#CBD5E1] bg-white text-[#0F172A] focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={markFilteredEntries.length === 0}
+                    onClick={() => {
+                      setMarkConfirmBulk(false);
+                      setMarkSelectedIds((prev) => {
+                        const next = new Set(prev);
+                        if (allMarkVisibleChecked) {
+                          for (const e of markFilteredEntries) next.delete(e.id);
+                        } else {
+                          for (const e of markFilteredEntries) next.add(e.id);
+                        }
+                        return next;
+                      });
+                    }}
+                    className="px-3 py-2 rounded-lg border border-[#CBD5E1] bg-[#F8FAFC] hover:bg-[#F1F5F9] disabled:opacity-45 text-xs font-semibold text-[#1E293B]"
+                  >
+                    {allMarkVisibleChecked ? 'Batal Pilih Tampil' : 'Tandai Semua Tampil'}
+                  </button>
+                  {markSelectedIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMarkSelectedIds(new Set());
+                        setMarkConfirmBulk(false);
+                      }}
+                      className="text-xs font-semibold text-[#2563EB] hover:underline"
+                    >
+                      Reset ({markSelectedIds.size})
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex-1 min-h-[200px] max-h-80 overflow-y-auto rounded-xl border border-[#DCE5F2] divide-y divide-[#EEF2F7]">
+                  {markFilteredEntries.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-[#64748B]">
+                      Tidak ada sesi jadwal yang cocok dengan pencarian.
+                    </div>
+                  ) : (
+                    markFilteredEntries.map((entry) => {
+                      const checked = markSelectedIds.has(entry.id);
+                      return (
+                        <div
+                          key={entry.id}
+                          className={`flex items-center justify-between gap-3 px-3 py-2.5 text-xs transition-colors ${
+                            checked ? 'bg-[#FEF2F2]' : 'hover:bg-[#F8FAFF]'
+                          }`}
+                        >
+                          <label className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                setMarkConfirmBulk(false);
+                                setMarkSelectedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(entry.id)) next.delete(entry.id);
+                                  else next.add(entry.id);
+                                  return next;
+                                });
+                              }}
+                              className="accent-[#DC2626] shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-[#0F295C] truncate">
+                                {entry.subject}
+                              </div>
+                              <div className="text-[11px] text-[#64748B] truncate">
+                                {entry.date} · {entry.time} · Kelas {entry.kelasLabel} · {entry.ruangLabel}
+                              </div>
+                            </div>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDeleteEntries([entry.id]);
+                              setSelectedEntryIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(entry.id);
+                                return next;
+                              });
+                              setMarkSelectedIds((prev) => {
+                                const next = new Set(prev);
+                                next.delete(entry.id);
+                                return next;
+                              });
+                              flashNotice(
+                                `Sesi "${entry.subject}" (${entry.kelasLabel}) telah dihapus.`,
+                              );
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#FEE2E2] hover:bg-[#DC2626] text-[#B91C1C] hover:text-white font-semibold text-[11px] transition-colors shrink-0"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Hapus
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {markConfirmBulk && markSelectedIds.size > 0 ? (
+                  <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#FCA5A5] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-[#991B1B]">
+                      Yakin menghapus {markSelectedIds.size} sesi jadwal yang ditandai?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMarkConfirmBulk(false)}
+                        className="px-3 py-1.5 rounded-lg border border-[#CBD5E1] bg-white text-[#334155] font-semibold"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const ids = [...markSelectedIds];
+                          onDeleteEntries(ids);
+                          setSelectedEntryIds((prev) => {
+                            const next = new Set(prev);
+                            for (const id of ids) next.delete(id);
+                            return next;
+                          });
+                          setModal(null);
+                          setCurrentPage(1);
+                          flashNotice(`${ids.length} sesi jadwal yang ditandai berhasil dihapus.`);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white font-bold"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Ya, Hapus {markSelectedIds.size} Jadwal
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0]">
+                    <span className="text-xs text-[#64748B] tabular-nums">
+                      {markSelectedIds.size > 0
+                        ? `${markSelectedIds.size} sesi jadwal ditandai`
+                        : 'Centang sesi jadwal yang ingin dihapus'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setModal(null)}
+                        className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                      >
+                        Tutup
+                      </button>
+                      <button
+                        type="button"
+                        disabled={markSelectedIds.size === 0}
+                        onClick={() => setMarkConfirmBulk(true)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-45 text-white text-xs font-bold shadow-xs"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Hapus Terpilih ({markSelectedIds.size})
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* CONFIRM DELETE ALL SCHEDULES MODAL */}
+      {modal?.type === 'confirmDeleteAll' && (
+        <div
+          className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-[#EEF2F7] pb-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#FEF2F2] text-[#DC2626] flex items-center justify-center shrink-0">
+                    <AlertTriangle className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-[#0F295C]">
+                      Hapus Semua Jadwal Ulangan?
+                    </h3>
+                    <p className="text-xs text-[#64748B]">
+                      Seluruh {entries.length} sesi jadwal akan dikosongkan.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModal(null)}
+                  className="w-8 h-8 rounded-lg hover:bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B] leading-relaxed">
+                Seluruh daftar mata pelajaran di halaman ini, sisi belakang Kartu PAS, Matriks
+                Pengawas Ujian, Berita Acara, dan Cloud Firestore akan ikut dikosongkan. Anda
+                tetap bisa menambahkan jadwal baru atau menekan{' '}
+                <strong>Reset Ulang Jadwal</strong> kapan saja.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setModal(null)}
+                  className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const count = entries.length;
+                    onClearAllEntries();
+                    setSelectedEntryIds(new Set());
+                    setSelectedDayIso('');
+                    setCurrentPage(1);
+                    setModal(null);
+                    flashNotice(`Seluruh ${count} sesi jadwal ulangan telah dihapus.`);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold shadow-xs"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Ya, Hapus Semua ({entries.length})
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM RESET DEFAULTS MODAL */}
+      {modal?.type === 'confirmResetDefaults' && (
+        <div
+          className="fixed inset-0 z-50 bg-[#041434]/55 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl border border-[#DCE5F2] w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-[#EEF2F7] pb-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#EFF6FF] text-[#1D4ED8] flex items-center justify-center shrink-0">
+                    <RotateCcw className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-display font-bold text-base text-[#0F295C]">
+                      Reset Ulang Jadwal Ulangan?
+                    </h3>
+                    <p className="text-xs text-[#64748B]">
+                      Kembalikan seluruh daftar ke jadwal standar PAS bawaan.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModal(null)}
+                  className="w-8 h-8 rounded-lg hover:bg-[#F1F5F9] text-[#475569] flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-[#EFF6FF] border border-[#BFDBFE] text-xs text-[#1E3A8A] leading-relaxed">
+                Jadwal yang dihapus atau diubah akan digantikan oleh jadwal standar bawaan aplikasi
+                dan otomatis disinkronkan ke Kartu PAS, Pengawas Ujian, serta penyimpanan Cloud.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setModal(null)}
+                  className="px-4 py-2 rounded-lg border border-[#CBD5E1] text-xs font-semibold text-[#475569] hover:bg-[#F8FAFC]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetDefaults();
+                    setSelectedEntryIds(new Set());
+                    setSelectedDayIso('');
+                    setSelectedClassFilter('');
+                    setSelectedRoomFilter('');
+                    setSearchQuery('');
+                    setCurrentPage(1);
+                    setModal(null);
+                    flashNotice(
+                      'Jadwal ulangan berhasil direset ulang ke pengaturan bawaan & tersinkron.',
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold shadow-xs"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Ya, Reset Ulang Jadwal
                 </button>
               </div>
             </div>

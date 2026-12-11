@@ -17,6 +17,7 @@ import type { AuthUser, UserRole } from './authClient';
 export type PasDatasetId =
   | 'students'
   | 'committee'
+  | 'teachers'
   | 'schedules'
   | 'proctors'
   | 'proctor_matrix'
@@ -28,6 +29,7 @@ export type PasDatasetId =
 export const ALL_PAS_DATASET_IDS: PasDatasetId[] = [
   'students',
   'committee',
+  'teachers',
   'schedules',
   'proctors',
   'proctor_matrix',

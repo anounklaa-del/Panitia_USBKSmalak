@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
-  Box,
   LayoutGrid,
   LogOut,
   Menu,
@@ -13,6 +12,11 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { AccountAccessManager } from './components/AccountAccessManager';
+import {
+  ActivityReportPrintBlock,
+  type ActivityReportPrintScope,
+} from './components/ActivityReportPrintRenderer';
+import { ActivityReportWorkspace } from './components/ActivityReportWorkspace';
 import { AppSidebar, WORKSPACE_META } from './components/AppSidebar';
 import { CommitteeAvatar } from './components/CommitteeAvatars';
 import { CommitteeManager } from './components/CommitteeManager';
@@ -30,7 +34,6 @@ import { DeskStickerStudio } from './components/DeskStickerStudio';
 import { ExportArchivePanel } from './components/ExportArchivePanel';
 import { ExamScheduleManager } from './components/ExamScheduleManager';
 import { LoginGate } from './components/LoginGate';
-import { Mockup3DViewer } from './components/Mockup3DViewer';
 import { SheetPagesBlock } from './components/PrintSheetRenderer';
 import { ParticipantListPagesBlock } from './components/ParticipantListRenderer';
 import { ParticipantListWorkspace } from './components/ParticipantListWorkspace';
@@ -59,6 +62,8 @@ import {
   SystemSettingsWorkspace,
   type SystemBackupPayload,
 } from './components/SystemSettingsWorkspace';
+import { TeacherDataManager } from './components/TeacherDataManager';
+import { TeacherRosterPrintBlock } from './components/TeacherRosterPrintRenderer';
 import {
   COMMITTEE_MASTER,
   type CommitteeMember,
@@ -80,6 +85,12 @@ import {
   type RulesAndBellConfig,
   type RulesBellDocId,
 } from './data/rulesAndBellData';
+import {
+  loadTeachers,
+  resetTeachersToDefault,
+  saveTeachers,
+  type TeacherRecord,
+} from './data/teacherData';
 import {
   computeSheetGeometry,
   computeStickerGeometry,
@@ -134,16 +145,19 @@ import { buildParticipantListPages } from './utils/participantListBuilder';
 import { formatStudentQrPayload, getQrSymbolData } from './utils/qrGenerator';
 import {
   areMatricesEqual,
+  areProctorsEqual,
   buildScheduleSyncedProctorMatrix,
   getProctorDutyList,
   loadProctorMatrix,
   loadProctors,
+  resequenceMatrixFromSlot,
   resetProctorMatrixToDefault,
   resetProctorsToDefault,
   saveProctorMatrix,
   saveProctors,
   sortAndRenumberProctorMatrix,
   syncLiveProctorCache,
+  syncProctorsWithTeachers,
   type ProctorDutyItem,
 } from './utils/proctorStore';
 import {
@@ -164,6 +178,7 @@ import {
   buildSeatingPages,
   getSeatingPaperDimensions,
 } from './utils/seatingPlanBuilder';
+import { buildActivityReport } from './utils/activityReportBuilder';
 
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -188,9 +203,9 @@ export default function App() {
   const [students, setStudents] = useState<StudentRecord[]>(() => {
     try {
       const saved = localStorage.getItem('pas_students_custom_v1');
-      if (saved) {
+      if (saved !== null) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch {
       // ignore storage failure
@@ -209,6 +224,7 @@ export default function App() {
     }
     return COMMITTEE_MASTER;
   });
+  const [teachers, setTeachers] = useState<TeacherRecord[]>(() => loadTeachers());
   const [config, setConfig] = useState<PrepressConfig>(() => {
     try {
       const saved = localStorage.getItem('pas_prepress_v2_cfg');
@@ -299,12 +315,14 @@ export default function App() {
     selectedClass?: string;
     filterSummary?: string;
   } | null>(null);
-  const [proctors, setProctors] = useState<ProctorRecord[]>(() => loadProctors());
+  const [proctors, setProctors] = useState<ProctorRecord[]>(() =>
+    syncProctorsWithTeachers(loadTeachers(), loadProctors()),
+  );
   const [proctorMatrix, setProctorMatrix] = useState<ProctorMatrixSession[]>(() =>
     buildScheduleSyncedProctorMatrix(
       scheduleEntries,
       students,
-      proctors,
+      syncProctorsWithTeachers(loadTeachers(), loadProctors()),
       loadProctorMatrix(),
     ),
   );
@@ -314,6 +332,7 @@ export default function App() {
     matrix: ProctorMatrixSession[];
     filterSummary?: string;
   } | null>(null);
+  const [reportPrintScope, setReportPrintScope] = useState<ActivityReportPrintScope>('all');
   const [beritaAcaraConfig, setBeritaAcaraConfig] = useState<BeritaAcaraConfig>(() => {
     try {
       const savedV2 = localStorage.getItem('pas_berita_acara_cfg_v2');
@@ -382,6 +401,7 @@ export default function App() {
   const latestCloudStateRef = useRef({
     students,
     committeeMembers,
+    teachers,
     scheduleEntries,
     proctors,
     proctorMatrix,
@@ -394,6 +414,7 @@ export default function App() {
   latestCloudStateRef.current = {
     students,
     committeeMembers,
+    teachers,
     scheduleEntries,
     proctors,
     proctorMatrix,
@@ -405,6 +426,7 @@ export default function App() {
   };
 
   const lastAppliedSettingsJsonRef = useRef<string>(JSON.stringify(settingsBundle));
+  const lastAppliedProctorsJsonRef = useRef<string>(JSON.stringify(proctors));
   const lastAppliedMatrixJsonRef = useRef<string>(JSON.stringify(proctorMatrix));
   const cloudSyncReadyRef = useRef<boolean>(false);
 
@@ -420,6 +442,10 @@ export default function App() {
         }
         case 'committee': {
           const items = state.committeeMembers.slice(0, 2000);
+          return { payload: { items }, itemCount: items.length };
+        }
+        case 'teachers': {
+          const items = state.teachers.slice(0, 2000);
           return { payload: { items }, itemCount: items.length };
         }
         case 'schedules': {
@@ -502,6 +528,7 @@ export default function App() {
         await saveCloudDataset(datasetId, env.payload, env.itemCount, currentAuthUser.username);
       }
       lastAppliedSettingsJsonRef.current = JSON.stringify(latestCloudStateRef.current.settingsBundle);
+      lastAppliedProctorsJsonRef.current = JSON.stringify(latestCloudStateRef.current.proctors);
       lastAppliedMatrixJsonRef.current = JSON.stringify(latestCloudStateRef.current.proctorMatrix);
       setLastSyncedAt(
         new Intl.DateTimeFormat('id-ID', {
@@ -584,12 +611,16 @@ export default function App() {
 
           switch (datasetId) {
             case 'students': {
-              if (Array.isArray(payload.items) && payload.items.length > 0) {
+              if (Array.isArray(payload.items)) {
                 const nextStudents = payload.items as StudentRecord[];
                 latestCloudStateRef.current.students = nextStudents;
                 setStudents(nextStudents);
                 setSelectedStudentNo((prev) =>
-                  nextStudents.some((s) => s.no === prev) ? prev : nextStudents[0].no,
+                  nextStudents.length === 0
+                    ? ''
+                    : nextStudents.some((s) => s.no === prev)
+                      ? prev
+                      : nextStudents[0].no,
                 );
                 try {
                   localStorage.setItem('pas_students_custom_v1', JSON.stringify(nextStudents));
@@ -608,6 +639,15 @@ export default function App() {
                 } catch {
                   // ignore
                 }
+              }
+              break;
+            }
+            case 'teachers': {
+              if (Array.isArray(payload.items)) {
+                const nextTeachers = payload.items as TeacherRecord[];
+                latestCloudStateRef.current.teachers = nextTeachers;
+                setTeachers(nextTeachers);
+                saveTeachers(nextTeachers);
               }
               break;
             }
@@ -630,13 +670,22 @@ export default function App() {
               break;
             }
             case 'proctors': {
-              if (Array.isArray(payload.items) && payload.items.length > 0) {
-                const nextProctors = [...(payload.items as ProctorRecord[])].sort(
+              if (Array.isArray(payload.items)) {
+                const incomingProctors = [...(payload.items as ProctorRecord[])].sort(
                   (a, b) => a.code - b.code,
                 );
-                latestCloudStateRef.current.proctors = nextProctors;
-                setProctors(nextProctors);
-                saveProctors(nextProctors);
+                const syncedProctors = syncProctorsWithTeachers(
+                  latestCloudStateRef.current.teachers,
+                  incomingProctors,
+                );
+                latestCloudStateRef.current.proctors = syncedProctors;
+                lastAppliedProctorsJsonRef.current = JSON.stringify(syncedProctors);
+                setProctors(syncedProctors);
+                saveProctors(syncedProctors);
+                if (!areProctorsEqual(incomingProctors, syncedProctors)) {
+                  const items = syncedProctors.slice(0, 2000);
+                  void pushDatasetToCloud('proctors', { items }, items.length);
+                }
               }
               break;
             }
@@ -979,6 +1028,9 @@ export default function App() {
     if (Array.isArray(payload.committeeMembers) && payload.committeeMembers.length > 0) {
       persistCommitteeMembers(payload.committeeMembers);
     }
+    if (Array.isArray(payload.teachers)) {
+      persistTeachers(payload.teachers);
+    }
     if (Array.isArray(payload.scheduleEntries)) {
       const { entries: migratedSchedules } = migrateLegacyScheduleEntries(
         payload.scheduleEntries,
@@ -1047,9 +1099,32 @@ export default function App() {
 
   const handleDeleteStudent = (no: string) => {
     const next = students.filter((s) => s.no !== no);
-    if (next.length === 0) return;
     persistStudents(next);
-    if (selectedStudentNo === no) setSelectedStudentNo(next[0].no);
+    if (selectedStudentNo === no) {
+      setSelectedStudentNo(next[0]?.no ?? '');
+    }
+  };
+
+  const handleDeleteStudentsMany = (nos: string[]) => {
+    if (nos.length === 0) return;
+    const targetSet = new Set(nos);
+    const next = students.filter((s) => !targetSet.has(s.no));
+    persistStudents(next);
+    if (targetSet.has(selectedStudentNo)) {
+      setSelectedStudentNo(next[0]?.no ?? '');
+    }
+    setSheetIndex(0);
+    setStickerSheetIndex(0);
+  };
+
+  const handleDeleteAllStudents = () => {
+    persistStudents([]);
+    setSelectedStudentNo('');
+    setSheetIndex(0);
+    setStickerSheetIndex(0);
+    setSeatingPageIndex(0);
+    setAttendancePageIndex(0);
+    setParticipantListPageIndex(0);
   };
 
   const handleResetStudents = () => {
@@ -1103,6 +1178,55 @@ export default function App() {
     void pushDatasetToCloud('committee', { items }, items.length);
   };
 
+  const persistTeachers = (next: TeacherRecord[]) => {
+    latestCloudStateRef.current.teachers = next;
+    setTeachers(next);
+    saveTeachers(next);
+    const items = next.slice(0, 2000);
+    void pushDatasetToCloud('teachers', { items }, items.length);
+  };
+
+  const handleAddTeacher = (record: TeacherRecord) => {
+    persistTeachers([...teachers, record]);
+  };
+
+  const handleUpdateTeacher = (id: string, updated: TeacherRecord) => {
+    persistTeachers(teachers.map((t) => (t.id === id ? updated : t)));
+  };
+
+  const handleDeleteTeacher = (id: string) => {
+    const next = teachers.filter((t) => t.id !== id);
+    persistTeachers(next);
+  };
+
+  const handleDeleteTeachers = (ids: string[]) => {
+    const idSet = new Set(ids);
+    const next = teachers.filter((t) => !idSet.has(t.id));
+    persistTeachers(next);
+  };
+
+  const handleDeleteAllTeachers = () => {
+    persistTeachers([]);
+  };
+
+  const handleResetTeachers = () => {
+    const fresh = resetTeachersToDefault();
+    latestCloudStateRef.current.teachers = fresh;
+    setTeachers(fresh);
+    const items = fresh.slice(0, 2000);
+    void pushDatasetToCloud('teachers', { items }, items.length);
+  };
+
+  const handleImportTeachers = (records: TeacherRecord[], mode: 'append' | 'replace') => {
+    const next = mode === 'replace' ? records : [...teachers, ...records];
+    persistTeachers(next);
+  };
+
+  const handleTeacherRosterPrint = () => {
+    pendingPrintRef.current = true;
+    setTeachers((prev) => [...prev]);
+  };
+
   const activeChair = useMemo(
     () =>
       committeeMembers.find((m) => m.jabatan === 'Ketua Panitia' && m.status === 'Aktif') ??
@@ -1149,12 +1273,36 @@ export default function App() {
     persistScheduleEntries(scheduleEntries.filter((e) => !targetSet.has(e.id)));
   };
 
+  const handleClearAllSchedules = () => {
+    persistScheduleEntries([]);
+  };
+
   const handleResetSchedules = () => {
     const defaults = resetScheduleEntriesToDefault();
     setScheduleEntries(defaults);
     const items = defaults.slice(0, 2000);
     void pushDatasetToCloud('schedules', { items }, items.length);
   };
+
+  useEffect(() => {
+    setProctors((prev) => {
+      const synced = syncProctorsWithTeachers(teachers, prev);
+      if (areProctorsEqual(prev, synced)) return prev;
+      latestCloudStateRef.current.proctors = synced;
+      saveProctors(synced);
+      const serialized = JSON.stringify(synced);
+      if (
+        cloudSyncReadyRef.current &&
+        serialized !== lastAppliedProctorsJsonRef.current &&
+        latestCloudStateRef.current.authUser
+      ) {
+        lastAppliedProctorsJsonRef.current = serialized;
+        const items = synced.slice(0, 2000);
+        void pushDatasetToCloud('proctors', { items }, items.length);
+      }
+      return synced;
+    });
+  }, [teachers, pushDatasetToCloud]);
 
   useEffect(() => {
     setProctorMatrix((prev) => {
@@ -1196,9 +1344,12 @@ export default function App() {
   }, [proctors, proctorMatrix, schedulesByClass, students]);
 
   const persistProctors = (next: ProctorRecord[]) => {
-    setProctors(next);
-    saveProctors(next);
-    const items = next.slice(0, 2000);
+    const ordered = [...next].sort((a, b) => a.code - b.code);
+    latestCloudStateRef.current.proctors = ordered;
+    lastAppliedProctorsJsonRef.current = JSON.stringify(ordered);
+    setProctors(ordered);
+    saveProctors(ordered);
+    const items = ordered.slice(0, 2000);
     void pushDatasetToCloud('proctors', { items }, items.length);
   };
 
@@ -1212,19 +1363,134 @@ export default function App() {
   };
 
   const handleAddProctor = (proctor: ProctorRecord) => {
-    persistProctors([...proctors, proctor].sort((a, b) => a.code - b.code));
+    const normName = proctor.nama.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const cleanNip = (proctor.nip ?? '').trim();
+    const matchedTeacher = teachers.find(
+      (t) =>
+        (cleanNip && t.nip.trim() === cleanNip) ||
+        t.nama.toLowerCase().replace(/[^a-z0-9]/g, '') === normName,
+    );
+
+    if (matchedTeacher) {
+      const linked: ProctorRecord = {
+        ...proctor,
+        teacherId: matchedTeacher.id,
+        mataPelajaran: proctor.mataPelajaran || matchedTeacher.mataPelajaran,
+      };
+      const updatedTeacher: TeacherRecord = {
+        ...matchedTeacher,
+        status: proctor.status === 'Aktif' ? 'Aktif' : 'Nonaktif',
+        tugasTambahan:
+          matchedTeacher.tugasTambahan.toLowerCase().includes('non-pengawas')
+            ? `Pengawas Ujian (Kode ${String(proctor.code).padStart(2, '0')})`
+            : matchedTeacher.tugasTambahan,
+      };
+      persistTeachers(teachers.map((t) => (t.id === matchedTeacher.id ? updatedTeacher : t)));
+      persistProctors([...proctors, linked]);
+      return;
+    }
+
+    const nextNoUrut =
+      teachers.length > 0 ? Math.max(...teachers.map((t) => t.noUrut)) + 1 : 1;
+    const newTeacherId = `guru-${Date.now()}`;
+    const newTeacher: TeacherRecord = {
+      id: newTeacherId,
+      noUrut: nextNoUrut,
+      nama: proctor.nama,
+      nip: cleanNip || '-',
+      nuptk: '-',
+      jenisKelamin:
+        proctor.avatarVariant === 'sekretaris' || proctor.avatarVariant === 'proktor'
+          ? 'P'
+          : 'L',
+      jabatan: 'Guru Mata Pelajaran',
+      mataPelajaran: proctor.mataPelajaran || 'Mata Pelajaran Umum',
+      tugasTambahan: `Pengawas Ujian (Kode ${String(proctor.code).padStart(2, '0')})`,
+      statusKepegawaian: cleanNip ? 'PNS' : 'GTT / Honorer',
+      golongan: cleanNip ? 'III/c' : '-',
+      pendidikan: 'S1',
+      status: proctor.status === 'Aktif' ? 'Aktif' : 'Nonaktif',
+      avatarVariant: proctor.avatarVariant,
+    };
+    persistTeachers([...teachers, newTeacher]);
+    persistProctors([
+      ...proctors,
+      {
+        ...proctor,
+        teacherId: newTeacherId,
+        mataPelajaran: newTeacher.mataPelajaran,
+      },
+    ]);
   };
 
   const handleUpdateProctor = (id: string, updated: ProctorRecord) => {
-    persistProctors(
-      proctors.map((p) => (p.id === id ? updated : p)).sort((a, b) => a.code - b.code),
+    const prev = proctors.find((p) => p.id === id);
+    const normPrevName = (prev?.nama ?? updated.nama).toLowerCase().replace(/[^a-z0-9]/g, '');
+    const matchedTeacher = teachers.find(
+      (t) =>
+        (updated.teacherId && t.id === updated.teacherId) ||
+        (prev?.teacherId && t.id === prev.teacherId) ||
+        t.nama.toLowerCase().replace(/[^a-z0-9]/g, '') === normPrevName,
     );
+
+    const enriched: ProctorRecord = matchedTeacher
+      ? {
+          ...updated,
+          teacherId: matchedTeacher.id,
+          mataPelajaran: updated.mataPelajaran ?? matchedTeacher.mataPelajaran,
+        }
+      : updated;
+
+    persistProctors(proctors.map((p) => (p.id === id ? enriched : p)));
+
+    if (matchedTeacher) {
+      persistTeachers(
+        teachers.map((t) =>
+          t.id === matchedTeacher.id
+            ? {
+                ...t,
+                nama: enriched.nama,
+                nip: enriched.nip?.trim() || '-',
+                avatarVariant: enriched.avatarVariant,
+                status: enriched.status === 'Aktif' ? 'Aktif' : 'Nonaktif',
+                mataPelajaran: enriched.mataPelajaran || t.mataPelajaran,
+              }
+            : t,
+        ),
+      );
+    }
   };
 
   const handleToggleProctorStatus = (id: string, nextStatus: ProctorStatus) => {
+    const target = proctors.find((p) => p.id === id);
     persistProctors(
       proctors.map((p) => (p.id === id ? { ...p, status: nextStatus } : p)),
     );
+    if (target) {
+      const normName = target.nama.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const matchedTeacher = teachers.find(
+        (t) =>
+          (target.teacherId && t.id === target.teacherId) ||
+          t.nama.toLowerCase().replace(/[^a-z0-9]/g, '') === normName,
+      );
+      if (matchedTeacher) {
+        persistTeachers(
+          teachers.map((t) =>
+            t.id === matchedTeacher.id
+              ? {
+                  ...t,
+                  status:
+                    nextStatus === 'Aktif'
+                      ? 'Aktif'
+                      : t.status === 'Cuti / Tugas Belajar'
+                        ? 'Cuti / Tugas Belajar'
+                        : 'Nonaktif',
+                }
+              : t,
+          ),
+        );
+      }
+    }
   };
 
   const handleDeleteProctor = (id: string) => {
@@ -1233,6 +1499,19 @@ export default function App() {
     if (next.length === 0) return;
     persistProctors(next);
     if (target) {
+      const normName = target.nama.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const matchedTeacher = teachers.find(
+        (t) =>
+          (target.teacherId && t.id === target.teacherId) ||
+          t.nama.toLowerCase().replace(/[^a-z0-9]/g, '') === normName,
+      );
+      if (matchedTeacher) {
+        persistTeachers(
+          teachers.map((t) =>
+            t.id === matchedTeacher.id ? { ...t, tugasTambahan: 'Non-Pengawas PAS' } : t,
+          ),
+        );
+      }
       persistProctorMatrix(
         proctorMatrix.map((sess) => ({
           ...sess,
@@ -1246,7 +1525,20 @@ export default function App() {
     sessionId: string,
     roomIdx: number,
     proctorCode: number | null,
+    autoContinue = true,
   ) => {
+    if (autoContinue) {
+      const { matrix: resequenced } = resequenceMatrixFromSlot(
+        proctorMatrix,
+        proctors,
+        sessionId,
+        roomIdx,
+        proctorCode,
+      );
+      persistProctorMatrix(resequenced);
+      return;
+    }
+
     persistProctorMatrix(
       proctorMatrix.map((sess) => {
         if (sess.id !== sessionId) return sess;
@@ -1261,13 +1553,31 @@ export default function App() {
     persistProctorMatrix(nextMatrix);
   };
 
-  const handleResyncProctorsFromSchedule = () => {
-    const fresh = buildScheduleSyncedProctorMatrix(scheduleEntries, students, proctors);
+  const handleResyncProctorsFromSchedule = (options?: {
+    avoidSubjectClash?: boolean;
+    realignCodesToTeacherOrder?: boolean;
+  }) => {
+    const syncedProctors = syncProctorsWithTeachers(teachers, proctors, {
+      realignCodesToTeacherOrder: options?.realignCodesToTeacherOrder,
+    });
+    if (!areProctorsEqual(proctors, syncedProctors)) {
+      persistProctors(syncedProctors);
+    }
+    const fresh = buildScheduleSyncedProctorMatrix(
+      scheduleEntries,
+      students,
+      syncedProctors,
+      undefined,
+      {
+        avoidSubjectClash: options?.avoidSubjectClash,
+        teachers,
+      },
+    );
     persistProctorMatrix(fresh);
   };
 
   const handleResetProctors = () => {
-    const defaultProctors = resetProctorsToDefault();
+    const defaultProctors = syncProctorsWithTeachers(teachers, resetProctorsToDefault());
     const defaultMatrix = resetProctorMatrixToDefault();
     const syncedMatrix = buildScheduleSyncedProctorMatrix(
       scheduleEntries,
@@ -1387,8 +1697,15 @@ export default function App() {
         stickerConfig.groupingMode,
         seatingConfig,
         cardFilterDesc,
-      ),
-    [students, filteredStudents, stickerConfig.groupingMode, seatingConfig, cardFilterDesc],
+      ).filter((plan) => !roomOverrides[plan.ruang]?.excluded),
+    [
+      students,
+      filteredStudents,
+      stickerConfig.groupingMode,
+      seatingConfig,
+      cardFilterDesc,
+      roomOverrides,
+    ],
   );
   const seatingPages = useMemo(
     () => buildSeatingPages(seatingRoomPlans, seatingConfig.variant),
@@ -1542,6 +1859,30 @@ export default function App() {
     [rulesBellConfig.printScope, rulesBellConfig.activeDoc],
   );
 
+  const activityReportData = useMemo(
+    () =>
+      buildActivityReport({
+        students,
+        teachers,
+        committeeMembers,
+        scheduleEntries,
+        schedulesMap: schedulesByClass,
+        proctors,
+        proctorMatrix,
+        beritaAcaraRecords,
+      }),
+    [
+      students,
+      teachers,
+      committeeMembers,
+      scheduleEntries,
+      schedulesByClass,
+      proctors,
+      proctorMatrix,
+      beritaAcaraRecords,
+    ],
+  );
+
   const totalPrintPages =
     activeTab === 'sticker'
       ? printStickerIndices.length
@@ -1594,6 +1935,7 @@ export default function App() {
     beritaAcaraPrintRecords,
     beritaAcaraConfig,
     rulesBellConfig,
+    reportPrintScope,
     beritaAcaraOverrides,
     beritaAcaraRecords,
     proctors,
@@ -1691,6 +2033,11 @@ export default function App() {
     }
   };
 
+  const handleActivityReportPrint = (scope: ActivityReportPrintScope) => {
+    pendingPrintRef.current = true;
+    setReportPrintScope(scope);
+  };
+
   const handleCsvUpload = async (ev: React.ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
     if (!file) return;
@@ -1734,9 +2081,15 @@ export default function App() {
 
   const handleQuickArchiveDownload = async () => {
     if (zipBusy) return;
+    const batch =
+      filteredStudents.length > 0
+        ? filteredStudents
+        : selectedStudent
+          ? [selectedStudent]
+          : [];
+    if (batch.length === 0) return;
     setZipBusy(true);
     try {
-      const batch = filteredStudents.length > 0 ? filteredStudents : [selectedStudent];
       const res = await buildStructuredZipArchive(
         batch,
         config,
@@ -1845,7 +2198,6 @@ export default function App() {
   );
   const hasSettingsDrawer =
     activeTab === 'studio' ||
-    activeTab === 'mockup3d' ||
     activeTab === 'sticker' ||
     activeTab === 'seating' ||
     activeTab === 'attendance';
@@ -1861,9 +2213,11 @@ export default function App() {
           : activeTab === 'berita_acara'
             ? beritaAcaraDims.paperW
             : activeTab === 'students' ||
+                activeTab === 'teachers' ||
                 activeTab === 'schedule' ||
                 activeTab === 'proctor' ||
-                activeTab === 'rules_bell'
+                activeTab === 'rules_bell' ||
+                activeTab === 'report'
               ? 210
               : geo.paperW;
   const activePageH =
@@ -1876,9 +2230,11 @@ export default function App() {
           : activeTab === 'berita_acara'
             ? beritaAcaraDims.paperH
             : activeTab === 'students' ||
+                activeTab === 'teachers' ||
                 activeTab === 'schedule' ||
                 activeTab === 'proctor' ||
-                activeTab === 'rules_bell'
+                activeTab === 'rules_bell' ||
+                activeTab === 'report'
               ? 297
               : geo.paperH;
 
@@ -1921,6 +2277,7 @@ export default function App() {
             schoolLogoUri={schoolSettings.logoDataUri}
             counts={{
               committeeMembers: committeeMembers.length,
+              teachers: teachers.length,
               totalStudents: students.length,
               scheduleSessions: combinedScheduleRows.length,
               proctors: proctors.length,
@@ -2023,9 +2380,11 @@ export default function App() {
 
                 {activeTab !== 'dashboard' &&
                   activeTab !== 'committee' &&
+                  activeTab !== 'teachers' &&
                   activeTab !== 'students' &&
                   activeTab !== 'schedule' &&
                   activeTab !== 'proctor' &&
+                  activeTab !== 'report' &&
                   activeTab !== 'settings' &&
                   activeTab !== 'accounts' && (
                   <button
@@ -2144,7 +2503,7 @@ export default function App() {
           {/* Main Split Workspace */}
           <div className="flex flex-1 min-h-0 overflow-hidden">
             <SettingsDrawer
-              open={settingsOpen && (activeTab === 'studio' || activeTab === 'mockup3d')}
+              open={settingsOpen && activeTab === 'studio'}
               onClose={() => setSettingsOpen(false)}
               title="Pengaturan Kartu & Cetak"
               subtitle="Kertas, bleed, imposisi, filter siswa & QR"
@@ -2495,7 +2854,7 @@ export default function App() {
               {/* Section 3: Student Filter & Paste November Class Selector */}
               <div className="pt-4 border-t border-[#E2E8F0]">
                 <h2 className="font-display font-bold text-[11px] uppercase tracking-wider text-[#64748B] mb-2">
-                  Filter Siswa &amp; Sampel 3D
+                  Filter Siswa &amp; Sampel Kartu
                 </h2>
 
                 <label className="block text-[#44546A] font-medium mb-1">Kelas (Jadwal Paste November)</label>
@@ -2562,35 +2921,43 @@ export default function App() {
                 </div>
 
                 <label className="block text-[#44546A] font-medium mb-1">
-                  Siswa Aktif (Mockup 3D &amp; SVG)
+                  Siswa Aktif (Pratinjau Kartu)
                 </label>
-                <select
-                  value={selectedStudent.no}
-                  onChange={(e) => setSelectedStudentNo(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-[#CBD5E1] bg-white text-[#131C31] mb-2.5"
-                >
-                  {filteredStudents.slice(0, 120).map((s) => (
-                    <option key={s.no} value={s.no}>
-                      #{s.no} — {s.nama} ({s.kelas})
-                    </option>
-                  ))}
-                </select>
+                {selectedStudent ? (
+                  <>
+                    <select
+                      value={selectedStudent.no}
+                      onChange={(e) => setSelectedStudentNo(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-[#CBD5E1] bg-white text-[#131C31] mb-2.5"
+                    >
+                      {filteredStudents.slice(0, 120).map((s) => (
+                        <option key={s.no} value={s.no}>
+                          #{s.no} — {s.nama} ({s.kelas})
+                        </option>
+                      ))}
+                    </select>
 
-                <label className="flex items-start gap-2 text-[#334155] mb-3 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={config.showDeskOnCard}
-                    onChange={(e) => updateConfig({ showDeskOnCard: e.target.checked })}
-                    className="accent-[#1F3864] mt-0.5"
-                  />
-                  <span>
-                    Sinkron No. Meja pada Kartu (
-                    <span className="font-mono text-[#1F3864]">
-                      {selectedStudent.ruang} ({deskLookup[selectedStudent.no] ?? 'MEJA 01'})
-                    </span>
-                    )
-                  </span>
-                </label>
+                    <label className="flex items-start gap-2 text-[#334155] mb-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={config.showDeskOnCard}
+                        onChange={(e) => updateConfig({ showDeskOnCard: e.target.checked })}
+                        className="accent-[#1F3864] mt-0.5"
+                      />
+                      <span>
+                        Sinkron No. Meja pada Kartu (
+                        <span className="font-mono text-[#1F3864]">
+                          {selectedStudent.ruang} ({deskLookup[selectedStudent.no] ?? 'MEJA 01'})
+                        </span>
+                        )
+                      </span>
+                    </label>
+                  </>
+                ) : (
+                  <p className="text-[11px] text-[#64748B] mb-3">
+                    Belum ada data peserta ujian aktif.
+                  </p>
+                )}
 
                 <button
                   type="button"
@@ -2699,49 +3066,51 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="p-2.5 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] flex items-center gap-3">
-                      <div className="w-14 h-14 p-1 rounded-lg bg-white border border-[#1F3864] shrink-0">
-                        <QrCodeSvg
-                          student={selectedStudent}
-                          format={config.qrFormat}
-                          mejaLabel={
-                            config.showDeskOnCard ? deskLookup[selectedStudent.no] : undefined
-                          }
-                          className="w-full h-full"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="font-semibold text-[#1F3864] truncate">
-                          Uji Scan #{selectedStudent.no}
+                    {selectedStudent && (
+                      <div className="p-2.5 rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] flex items-center gap-3">
+                        <div className="w-14 h-14 p-1 rounded-lg bg-white border border-[#1F3864] shrink-0">
+                          <QrCodeSvg
+                            student={selectedStudent}
+                            format={config.qrFormat}
+                            mejaLabel={
+                              config.showDeskOnCard ? deskLookup[selectedStudent.no] : undefined
+                            }
+                            className="w-full h-full"
+                          />
                         </div>
-                        <div className="font-mono text-[10px] text-[#475569] break-all leading-tight mt-0.5">
-                          {formatStudentQrPayload(
-                            selectedStudent,
-                            config.qrFormat,
-                            config.showDeskOnCard ? deskLookup[selectedStudent.no] : undefined,
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const payload = formatStudentQrPayload(
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-[#1F3864] truncate">
+                            Uji Scan #{selectedStudent.no}
+                          </div>
+                          <div className="font-mono text-[10px] text-[#475569] break-all leading-tight mt-0.5">
+                            {formatStudentQrPayload(
                               selectedStudent,
                               config.qrFormat,
                               config.showDeskOnCard ? deskLookup[selectedStudent.no] : undefined,
-                            );
-                            const sym = getQrSymbolData(payload);
-                            const svgStr = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${sym.viewBoxSize} ${sym.viewBoxSize}" width="240" height="240" shape-rendering="crispEdges"><rect width="${sym.viewBoxSize}" height="${sym.viewBoxSize}" fill="#FFFFFF"/><path d="${sym.pathData}" fill="#000000"/></svg>`;
-                            triggerBlobDownload(
-                              new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' }),
-                              `QR_Peserta_${selectedStudent.no}.svg`,
-                            );
-                          }}
-                          className="mt-1.5 text-[10px] font-semibold text-[#1F3864] underline hover:text-[#24407F]"
-                        >
-                          Unduh QR SVG ({selectedStudent.no})
-                        </button>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const payload = formatStudentQrPayload(
+                                selectedStudent,
+                                config.qrFormat,
+                                config.showDeskOnCard ? deskLookup[selectedStudent.no] : undefined,
+                              );
+                              const sym = getQrSymbolData(payload);
+                              const svgStr = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${sym.viewBoxSize} ${sym.viewBoxSize}" width="240" height="240" shape-rendering="crispEdges"><rect width="${sym.viewBoxSize}" height="${sym.viewBoxSize}" fill="#FFFFFF"/><path d="${sym.pathData}" fill="#000000"/></svg>`;
+                              triggerBlobDownload(
+                                new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' }),
+                                `QR_Peserta_${selectedStudent.no}.svg`,
+                              );
+                            }}
+                            className="mt-1.5 text-[10px] font-semibold text-[#1F3864] underline hover:text-[#24407F]"
+                          >
+                            Unduh QR SVG ({selectedStudent.no})
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </>
                 )}
               </div>
@@ -2823,62 +3192,48 @@ export default function App() {
                   onNavigateTab={handleSelectWorkspaceTab}
                 />
               )}
-              {(activeTab === 'studio' || activeTab === 'mockup3d') && (
+              {activeTab === 'teachers' && (
+                <TeacherDataManager
+                  teachers={teachers}
+                  proctors={proctors}
+                  onAddTeacher={handleAddTeacher}
+                  onUpdateTeacher={handleUpdateTeacher}
+                  onDeleteTeacher={handleDeleteTeacher}
+                  onDeleteTeachers={handleDeleteTeachers}
+                  onDeleteAllTeachers={handleDeleteAllTeachers}
+                  onResetTeachers={handleResetTeachers}
+                  onImportTeachers={handleImportTeachers}
+                  onPrintRoster={handleTeacherRosterPrint}
+                  onNavigateTab={handleSelectWorkspaceTab}
+                />
+              )}
+              {activeTab === 'studio' && (
               <div className="flex flex-col h-full overflow-hidden">
                 <div className="no-print bg-white border-b border-[#E2E8F0] px-4 py-2 flex items-center justify-between gap-3 shrink-0">
-                  <div className="inline-flex p-0.5 bg-[#F1F5F9] border border-[#E2E8F0] rounded-lg gap-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('studio')}
-                      className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold whitespace-nowrap transition-all duration-150 ${
-                        activeTab === 'studio'
-                          ? 'bg-[#1F3864] text-white shadow-2xs'
-                          : 'text-[#475569] hover:text-[#131C31]'
-                      }`}
-                    >
-                      <LayoutGrid className="w-3.5 h-3.5" />
-                      Lembar Cetak 2D
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('mockup3d')}
-                      className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold whitespace-nowrap transition-all duration-150 ${
-                        activeTab === 'mockup3d'
-                          ? 'bg-[#1F3864] text-white shadow-2xs'
-                          : 'text-[#475569] hover:text-[#131C31]'
-                      }`}
-                    >
-                      <Box className="w-3.5 h-3.5" />
-                      Pratinjau Mockup 3D
-                    </button>
+                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-[#1F3864] text-white text-xs font-semibold shadow-2xs whitespace-nowrap">
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    Lembar Cetak Kartu Peserta 2D
                   </div>
                   <span className="font-mono text-[11px] text-[#64748B] truncate tabular-nums">
-                    Sampel aktif: #{selectedStudent.no} {selectedStudent.nama} ({selectedStudent.kelas})
+                    {selectedStudent
+                      ? `Sampel aktif: #${selectedStudent.no} ${selectedStudent.nama} (${selectedStudent.kelas})`
+                      : 'Belum ada data peserta'}
                   </span>
                 </div>
                 <div className="flex-1 min-h-0 overflow-hidden">
-                  {activeTab === 'studio' ? (
-                    <CardSheetPreview
-                      students={filteredStudents}
-                      config={config}
-                      selectedStudent={selectedStudent}
-                      deskLookup={deskLookup}
-                      schedulesMap={schedulesByClass}
-                      academicYear={attendanceConfig.academicYear || '2026/2027'}
-                      sheetIndex={safeSheetIdx}
-                      onSheetIndexChange={setSheetIndex}
-                      onSelectStudent={(s) => setSelectedStudentNo(s.no)}
-                      onConfigChange={updateConfig}
-                      onPrintBatch={handleDirectPrint}
-                    />
-                  ) : (
-                    <Mockup3DViewer
-                      student={selectedStudent}
-                      config={config}
-                      deskLabel={deskLookup[selectedStudent.no]}
-                      schedulesMap={schedulesByClass}
-                    />
-                  )}
+                  <CardSheetPreview
+                    students={filteredStudents}
+                    config={config}
+                    selectedStudent={selectedStudent}
+                    deskLookup={deskLookup}
+                    schedulesMap={schedulesByClass}
+                    academicYear={attendanceConfig.academicYear || '2026/2027'}
+                    sheetIndex={safeSheetIdx}
+                    onSheetIndexChange={setSheetIndex}
+                    onSelectStudent={(s) => setSelectedStudentNo(s.no)}
+                    onConfigChange={updateConfig}
+                    onPrintBatch={handleDirectPrint}
+                  />
                 </div>
               </div>
             )}
@@ -2988,6 +3343,8 @@ export default function App() {
                 onAddStudent={handleAddStudent}
                 onUpdateStudent={handleUpdateStudent}
                 onDeleteStudent={handleDeleteStudent}
+                onDeleteStudents={handleDeleteStudentsMany}
+                onDeleteAllStudents={handleDeleteAllStudents}
                 onResetStudents={handleResetStudents}
                 onImportCsv={handleCsvUpload}
                 onInspectStudentCard={(st) => {
@@ -3013,6 +3370,7 @@ export default function App() {
                 onUpdateEntries={handleUpdateScheduleEntries}
                 onToggleStatus={handleToggleScheduleStatus}
                 onDeleteEntries={handleDeleteScheduleEntries}
+                onClearAllEntries={handleClearAllSchedules}
                 onResetDefaults={handleResetSchedules}
                 onPrintSchedule={handleSchedulePrint}
                 onNavigateTab={handleSelectWorkspaceTab}
@@ -3030,6 +3388,7 @@ export default function App() {
             {activeTab === 'proctor' && (
               <ProctorManager
                 proctors={proctors}
+                teachers={teachers}
                 matrix={proctorMatrix}
                 schedulesMap={schedulesByClass}
                 scheduleEntries={scheduleEntries}
@@ -3047,6 +3406,24 @@ export default function App() {
                 onNavigateTab={handleSelectWorkspaceTab}
               />
             )}
+            {activeTab === 'report' && (
+              <ActivityReportWorkspace
+                students={students}
+                teachers={teachers}
+                committeeMembers={committeeMembers}
+                scheduleEntries={scheduleEntries}
+                schedulesMap={schedulesByClass}
+                proctors={proctors}
+                proctorMatrix={proctorMatrix}
+                beritaAcaraRecords={beritaAcaraRecords}
+                schoolSettings={schoolSettings}
+                academicYear={attendanceConfig.academicYear || '2026/2027'}
+                onUpdateMatrixSlot={handleUpdateMatrixSlot}
+                onPrintReport={handleActivityReportPrint}
+                onNavigateTab={handleSelectWorkspaceTab}
+                onQuickJumpRoom={handleQuickJumpRoom}
+              />
+            )}
             {activeTab === 'settings' && (
               <SystemSettingsWorkspace
                 schoolSettings={schoolSettings}
@@ -3059,6 +3436,7 @@ export default function App() {
                 beritaAcaraConfig={beritaAcaraConfig}
                 students={students}
                 committeeMembers={committeeMembers}
+                teachers={teachers}
                 scheduleEntries={scheduleEntries}
                 proctors={proctors}
                 proctorMatrix={proctorMatrix}
@@ -3167,6 +3545,8 @@ export default function App() {
             activeTab !== 'students' &&
             activeTab !== 'schedule' &&
             activeTab !== 'proctor' &&
+            activeTab !== 'report' &&
+            activeTab !== 'teachers' &&
             config.cmykSoftProof
               ? 'contrast(0.95) saturate(0.92) sepia(0.04)'
               : undefined,
@@ -3229,6 +3609,17 @@ export default function App() {
                           forPrint
                         />
                       )
+                    : activeTab === 'teachers'
+                      ? teachers.length > 0 && (
+                          <TeacherRosterPrintBlock
+                            teachers={teachers}
+                            schoolName={schoolSettings.schoolName}
+                            schoolAddress={schoolSettings.address}
+                            academicYear={attendanceConfig.academicYear || '2026/2027'}
+                            principalName={schoolSettings.principalName}
+                            principalNip={schoolSettings.principalNip}
+                          />
+                        )
                     : activeTab === 'students'
                     ? students.length > 0 && (
                         <StudentRosterPrintBlock
@@ -3270,7 +3661,23 @@ export default function App() {
                             chairNip={activeChair?.nip}
                           />
                         )
-                        : filteredStudents.length > 0 && (
+                        : activeTab === 'report'
+                          ? (
+                            <ActivityReportPrintBlock
+                              report={activityReportData}
+                              scope={reportPrintScope}
+                              schoolName={schoolSettings.schoolName}
+                              schoolAddress={schoolSettings.address}
+                              semester={schoolSettings.semester}
+                              academicYear={attendanceConfig.academicYear || '2026/2027'}
+                              principalName={schoolSettings.principalName}
+                              principalNip={schoolSettings.principalNip}
+                              chairName={activeChair?.nama}
+                              chairNip={activeChair?.nip}
+                              cityLabel={attendanceConfig.cityLabel || 'Alalak'}
+                            />
+                          )
+                          : filteredStudents.length > 0 && (
                           <SheetPagesBlock
                             students={filteredStudents}
                             config={config}

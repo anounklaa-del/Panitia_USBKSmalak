@@ -4,7 +4,9 @@ import {
   PROCTORS_MASTER,
   type ProctorMatrixSession,
   type ProctorRecord,
+  type ProctorStatus,
 } from '../data/proctorData';
+import type { TeacherRecord } from '../data/teacherData';
 import { extractClassTier, normalizeRoomLabel } from './deskStickerBuilder';
 import {
   getLiveSchedulesMap,
@@ -239,6 +241,288 @@ function deriveJamKe(startMinutes: number, daySlotIdx: number, isFriday: boolean
   return ((daySlotIdx % 2) + 1) as 1 | 2;
 }
 
+function normalizeTeacherIdentityKey(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function cleanTeacherNip(nip?: string): string {
+  const val = (nip ?? '').trim();
+  return !val || val === '-' ? '' : val.replace(/\s+/g, '');
+}
+
+function parseExplicitKodeFromTask(tugasTambahan?: string): number | null {
+  if (!tugasTambahan) return null;
+  const match = tugasTambahan.match(/kode\s*0*(\d+)/i);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isFinite(num) && num >= 1 ? num : null;
+}
+
+export function isTeacherEligibleForProctor(teacher: TeacherRecord): boolean {
+  const taskLower = (teacher.tugasTambahan ?? '').toLowerCase();
+  if (taskLower.includes('non-pengawas') || taskLower.includes('bukan pengawas')) {
+    return false;
+  }
+  if (taskLower.includes('pengawas')) {
+    return true;
+  }
+  if (teacher.jabatan === 'Kepala Sekolah') {
+    return false;
+  }
+  if (
+    taskLower.includes('panitia pas') ||
+    taskLower.includes('ketua panitia') ||
+    taskLower.includes('sekretaris pas') ||
+    taskLower.includes('bendahara pas') ||
+    taskLower.includes('proktor pas') ||
+    taskLower.includes('koordinator ruang pas')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function areProctorsEqual(a: ProctorRecord[], b: ProctorRecord[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const pa = a[i];
+    const pb = b[i];
+    if (
+      pa.id !== pb.id ||
+      pa.code !== pb.code ||
+      pa.nama !== pb.nama ||
+      (pa.nip ?? '') !== (pb.nip ?? '') ||
+      pa.status !== pb.status ||
+      pa.avatarVariant !== pb.avatarVariant ||
+      (pa.teacherId ?? '') !== (pb.teacherId ?? '') ||
+      (pa.mataPelajaran ?? '') !== (pb.mataPelajaran ?? '')
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface SyncProctorsOptions {
+  /** Reassign proctor codes strictly 1..N in Data Guru `noUrut` order. */
+  realignCodesToTeacherOrder?: boolean;
+}
+
+/**
+ * Synchronizes the exam proctor list (`ProctorRecord[]`) against live `Data Guru` (`TeacherRecord[]`):
+ * - Every proctor record strictly originates from an eligible teacher in `Data Guru`.
+ * - Updates names, NIP, subject (`mataPelajaran`), avatar, and active status (`Aktif` vs `Tidak Aktif`)
+ *   for matched teachers, preserving existing code numbers unless `realignCodesToTeacherOrder` is enabled.
+ * - Drops any proctors whose linked teacher record was deleted, replaced, or marked `Non-Pengawas`.
+ * - Automatically registers newly added/imported eligible teachers from `Data Guru` with sequential codes.
+ */
+export function syncProctorsWithTeachers(
+  teachers: TeacherRecord[],
+  currentProctors: ProctorRecord[],
+  options?: SyncProctorsOptions,
+): ProctorRecord[] {
+  const orderedTeachers = [...teachers].sort(
+    (a, b) => a.noUrut - b.noUrut || a.nama.localeCompare(b.nama, 'id'),
+  );
+
+  const byId = new Map<string, TeacherRecord>();
+  const byNip = new Map<string, TeacherRecord>();
+  const byName = new Map<string, TeacherRecord>();
+  const byKode = new Map<number, TeacherRecord>();
+
+  for (const t of orderedTeachers) {
+    byId.set(t.id, t);
+    const nip = cleanTeacherNip(t.nip);
+    if (nip && !byNip.has(nip)) byNip.set(nip, t);
+    const nameKey = normalizeTeacherIdentityKey(t.nama);
+    if (nameKey && !byName.has(nameKey)) byName.set(nameKey, t);
+    const kode = parseExplicitKodeFromTask(t.tugasTambahan);
+    if (kode !== null && !byKode.has(kode)) byKode.set(kode, t);
+  }
+
+  if (options?.realignCodesToTeacherOrder) {
+    const prevByTeacherId = new Map<string, ProctorRecord>();
+    const prevByName = new Map<string, ProctorRecord>();
+    for (const p of currentProctors) {
+      if (p.teacherId && !prevByTeacherId.has(p.teacherId)) prevByTeacherId.set(p.teacherId, p);
+      const nameKey = normalizeTeacherIdentityKey(p.nama);
+      if (nameKey && !prevByName.has(nameKey)) prevByName.set(nameKey, p);
+    }
+
+    const realigned: ProctorRecord[] = [];
+    let codeSeq = 1;
+    for (const t of orderedTeachers) {
+      if (!isTeacherEligibleForProctor(t)) continue;
+      const prevMatch =
+        prevByTeacherId.get(t.id) ?? prevByName.get(normalizeTeacherIdentityKey(t.nama));
+      const cleanedNip = cleanTeacherNip(t.nip);
+      const record: ProctorRecord = {
+        id: prevMatch?.id || `prg-${t.id}`,
+        code: codeSeq,
+        nama: t.nama,
+        status: t.status === 'Aktif' ? 'Aktif' : 'Tidak Aktif',
+        avatarVariant: t.avatarVariant,
+        teacherId: t.id,
+        mataPelajaran: t.mataPelajaran,
+      };
+      if (cleanedNip) {
+        record.nip = cleanedNip;
+      }
+      if (prevMatch?.notes) {
+        record.notes = prevMatch.notes;
+      }
+      realigned.push(record);
+      codeSeq += 1;
+    }
+    return realigned;
+  }
+
+  const linkedTeacherIds = new Set<string>();
+  const usedCodes = new Set<number>();
+  const nextProctors: ProctorRecord[] = [];
+  const sortedPrev = [...currentProctors].sort((a, b) => a.code - b.code);
+
+  for (const p of sortedPrev) {
+    const pNip = cleanTeacherNip(p.nip);
+    const candidate =
+      (p.teacherId ? byId.get(p.teacherId) : undefined) ??
+      (pNip ? byNip.get(pNip) : undefined) ??
+      byName.get(normalizeTeacherIdentityKey(p.nama)) ??
+      byKode.get(p.code);
+
+    if (!candidate || linkedTeacherIds.has(candidate.id)) {
+      // Unmatched legacy/deleted proctor: remove cleanly so Data Pengawas always matches Data Guru
+      continue;
+    }
+
+    linkedTeacherIds.add(candidate.id);
+    if (!isTeacherEligibleForProctor(candidate)) {
+      // Excluded from proctor duties via Data Guru (e.g. Kepala Sekolah / Panitia / Non-Pengawas)
+      continue;
+    }
+
+    let code = p.code;
+    if (!Number.isFinite(code) || code < 1 || usedCodes.has(code)) {
+      let fallback = 1;
+      while (usedCodes.has(fallback)) fallback += 1;
+      code = fallback;
+    }
+    usedCodes.add(code);
+
+    const nextStatus: ProctorStatus =
+      candidate.status === 'Aktif' ? 'Aktif' : 'Tidak Aktif';
+    const cleanedNip = cleanTeacherNip(candidate.nip);
+    const syncedRecord: ProctorRecord = {
+      ...p,
+      code,
+      nama: candidate.nama,
+      status: nextStatus,
+      avatarVariant: candidate.avatarVariant,
+      teacherId: candidate.id,
+      mataPelajaran: candidate.mataPelajaran,
+    };
+    if (cleanedNip) {
+      syncedRecord.nip = cleanedNip;
+    } else {
+      delete syncedRecord.nip;
+    }
+    nextProctors.push(syncedRecord);
+  }
+
+  let nextCodeCursor = 1;
+
+  for (const t of orderedTeachers) {
+    if (linkedTeacherIds.has(t.id)) continue;
+    if (!isTeacherEligibleForProctor(t)) continue;
+
+    const explicitCode = parseExplicitKodeFromTask(t.tugasTambahan);
+    let assignedCode: number;
+    if (explicitCode !== null && !usedCodes.has(explicitCode)) {
+      assignedCode = explicitCode;
+    } else {
+      while (usedCodes.has(nextCodeCursor)) nextCodeCursor += 1;
+      assignedCode = nextCodeCursor;
+      nextCodeCursor += 1;
+    }
+    usedCodes.add(assignedCode);
+
+    const cleanedNip = cleanTeacherNip(t.nip);
+    const created: ProctorRecord = {
+      id: `prg-${t.id}`,
+      code: assignedCode,
+      nama: t.nama,
+      status: t.status === 'Aktif' ? 'Aktif' : 'Tidak Aktif',
+      avatarVariant: t.avatarVariant,
+      teacherId: t.id,
+      mataPelajaran: t.mataPelajaran,
+    };
+    if (cleanedNip) {
+      created.nip = cleanedNip;
+    }
+    nextProctors.push(created);
+  }
+
+  return nextProctors.sort((a, b) => a.code - b.code);
+}
+
+const SUBJECT_SYNONYMS: Array<string[]> = [
+  ['matematika', 'mtk'],
+  ['bahasa indonesia', 'b indonesia', 'bindo'],
+  ['bahasa inggris', 'b inggris', 'bing'],
+  ['pendidikan agama', 'pai', 'agama islam', 'bta'],
+  ['pendidikan pancasila', 'ppkn', 'pkn'],
+  ['informatika', 'tik', 'koding', 'kecerdasan artifisial'],
+  ['pjok', 'penjas', 'olahraga'],
+  ['seni budaya', 'sbk', 'seni rupa', 'seni musik'],
+  ['fisika'],
+  ['kimia'],
+  ['biologi'],
+  ['ekonomi', 'akuntansi'],
+  ['geografi'],
+  ['sosiologi'],
+  ['sejarah'],
+  ['bahasa arab'],
+  ['prakarya', 'pkwu'],
+];
+
+function normalizeSubjectTokens(raw: string): string[] {
+  return raw
+    .toLowerCase()
+    .split(/[/,&()+-]+/)
+    .map((part) => part.replace(/\b(umum|lanjut|tingkat|wajib|peminatan)\b/g, '').trim())
+    .filter((part) => part.length >= 2);
+}
+
+/**
+ * Checks whether a teacher's taught subject from `Data Guru` overlaps with any exam
+ * subject scheduled in a room slot from `Jadwal Ulangan`.
+ */
+export function doesTeacherSubjectClashWithExam(
+  teacherSubject: string | undefined,
+  examSubjects: string[],
+): boolean {
+  if (!teacherSubject || examSubjects.length === 0) return false;
+  const teacherTokens = normalizeSubjectTokens(teacherSubject);
+  if (teacherTokens.length === 0) return false;
+
+  for (const examSubj of examSubjects) {
+    const examTokens = normalizeSubjectTokens(examSubj);
+    for (const tt of teacherTokens) {
+      for (const et of examTokens) {
+        if (tt === et || (tt.length >= 4 && et.includes(tt)) || (et.length >= 4 && tt.includes(et))) {
+          return true;
+        }
+        for (const group of SUBJECT_SYNONYMS) {
+          const tHit = group.some((kw) => tt.includes(kw));
+          const eHit = group.some((kw) => et.includes(kw));
+          if (tHit && eHit) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Builds a proctor duty matrix strictly aligned with active ExamScheduleEntry slots
  * and actual StudentRecord room occupancy across Ruang 01..10.
@@ -255,6 +539,7 @@ export function buildScheduleSyncedProctorMatrix(
   students: StudentRecord[],
   proctors: ProctorRecord[],
   preserveFromMatrix?: ProctorMatrixSession[],
+  options?: { avoidSubjectClash?: boolean; teachers?: TeacherRecord[] },
 ): ProctorMatrixSession[] {
   const activeEntries = scheduleEntries.filter((e) => e.status === 'Aktif');
   if (activeEntries.length === 0) return [];
@@ -279,6 +564,7 @@ export function buildScheduleSyncedProctorMatrix(
     startMinutes: number;
     time: string;
     classes: Set<string>;
+    entries: ExamScheduleEntry[];
   }
   const slotMap = new Map<string, SlotBucket>();
 
@@ -293,9 +579,11 @@ export function buildScheduleSyncedProctorMatrix(
         startMinutes: startMin,
         time: normalizeMatrixTime(entry.time),
         classes: new Set(),
+        entries: [],
       });
     }
     const bucket = slotMap.get(key)!;
+    bucket.entries.push(entry);
     for (const c of entry.classes) {
       if (c.trim()) bucket.classes.add(c.trim());
     }
@@ -315,12 +603,29 @@ export function buildScheduleSyncedProctorMatrix(
     }
   }
 
+  const teacherById = new Map<string, TeacherRecord>();
+  const teacherByName = new Map<string, TeacherRecord>();
+  if (options?.teachers) {
+    for (const t of options.teachers) {
+      teacherById.set(t.id, t);
+      teacherByName.set(normalizeTeacherIdentityKey(t.nama), t);
+    }
+  }
+
   const activeProctors = [...proctors]
     .filter((p) => p.status === 'Aktif')
     .sort((a, b) => a.code - b.code);
   const allSortedProctors = [...proctors].sort((a, b) => a.code - b.code);
   const pool = activeProctors.length > 0 ? activeProctors : allSortedProctors;
   const activeCodeSet = new Set(pool.map((p) => p.code));
+
+  const getProctorSubject = (p: ProctorRecord): string | undefined => {
+    if (p.mataPelajaran) return p.mataPelajaran;
+    const t =
+      (p.teacherId ? teacherById.get(p.teacherId) : undefined) ??
+      teacherByName.get(normalizeTeacherIdentityKey(p.nama));
+    return t?.mataPelajaran;
+  };
 
   let cursor = 0;
   const dayOrder: string[] = [];
@@ -344,18 +649,22 @@ export function buildScheduleSyncedProctorMatrix(
     const rooms: Array<number | null> = Array(10).fill(null);
     const usedInRow = new Set<number>();
 
-    // Determine which rooms have active classes in this slot
+    // Determine which rooms have active classes in this slot & which subjects are tested there
     const roomHasExam: boolean[] = [];
+    const roomExamSubjects: string[][] = [];
     for (let r = 1; r <= 10; r++) {
       const classesInRoom = roomToClasses.get(r) ?? new Set();
       let hasExam = false;
-      for (const cls of classesInRoom) {
-        if (slot.classes.has(cls)) {
+      const subjSet = new Set<string>();
+      for (const entry of slot.entries) {
+        const overlapsRoom = entry.classes.some((c) => classesInRoom.has(c.trim()));
+        if (overlapsRoom) {
           hasExam = true;
-          break;
+          if (entry.subject.trim()) subjSet.add(entry.subject.trim());
         }
       }
       roomHasExam.push(hasExam);
+      roomExamSubjects.push([...subjSet]);
     }
 
     // Pass 1: Keep valid non-conflicting existing assignments for active rooms
@@ -378,17 +687,41 @@ export function buildScheduleSyncedProctorMatrix(
     // Pass 2: Assign remaining active rooms sequentially from pool without same-slot collision
     for (let rIdx = 0; rIdx < 10; rIdx++) {
       if (!roomHasExam[rIdx] || rooms[rIdx] !== null) continue;
+      // Preserve explicitly cleared (`null`) cells when syncing an existing session
+      // so manual deletions are not undone on reload or Cloud sync.
+      if (existing && existing.rooms[rIdx] === null) continue;
       if (pool.length === 0) continue;
 
       let chosen: number | null = null;
-      for (let tries = 0; tries < pool.length; tries++) {
-        const candidate = pool[(cursor + tries) % pool.length].code;
-        if (!usedInRow.has(candidate)) {
-          chosen = candidate;
-          cursor = (cursor + tries + 1) % pool.length;
-          break;
+
+      if (options?.avoidSubjectClash && roomExamSubjects[rIdx].length > 0) {
+        for (let tries = 0; tries < pool.length; tries++) {
+          const candidateProc = pool[(cursor + tries) % pool.length];
+          if (
+            !usedInRow.has(candidateProc.code) &&
+            !doesTeacherSubjectClashWithExam(
+              getProctorSubject(candidateProc),
+              roomExamSubjects[rIdx],
+            )
+          ) {
+            chosen = candidateProc.code;
+            cursor = (cursor + tries + 1) % pool.length;
+            break;
+          }
         }
       }
+
+      if (chosen === null) {
+        for (let tries = 0; tries < pool.length; tries++) {
+          const candidate = pool[(cursor + tries) % pool.length].code;
+          if (!usedInRow.has(candidate)) {
+            chosen = candidate;
+            cursor = (cursor + tries + 1) % pool.length;
+            break;
+          }
+        }
+      }
+
       if (chosen === null) {
         chosen = pool[cursor % pool.length].code;
         cursor = (cursor + 1) % pool.length;
@@ -408,6 +741,142 @@ export function buildScheduleSyncedProctorMatrix(
       rooms,
     };
   });
+}
+
+export interface ResequenceMatrixResult {
+  matrix: ProctorMatrixSession[];
+  updatedFollowingCount: number;
+}
+
+/**
+ * Updates a single cell `(sessionId, roomIdx)` to `newCode` (`number | null`)
+ * and automatically continues the proctor code sequence across all subsequent
+ * non-empty cells in chronological & room order.
+ *
+ * - If `newCode !== null` (replaced): continues from the proctor code right after `newCode`.
+ * - If `newCode === null` (deleted/cleared): finds the nearest preceding assigned code
+ *   before `(sessionId, roomIdx)` (or starts from the first active proctor if none)
+ *   and re-numbers all subsequent non-empty cells smoothly without gaps.
+ */
+export function resequenceMatrixFromSlot(
+  matrix: ProctorMatrixSession[],
+  proctors: ProctorRecord[],
+  sessionId: string,
+  roomIdx: number,
+  newCode: number | null,
+  options?: { forceResequence?: boolean },
+): ResequenceMatrixResult {
+  const ordered = sortAndRenumberProctorMatrix(matrix).map((sess) => ({
+    ...sess,
+    rooms: [...sess.rooms],
+  }));
+
+  if (roomIdx < 0 || roomIdx >= 10) {
+    return { matrix: ordered, updatedFollowingCount: 0 };
+  }
+
+  let targetSessionIdx = ordered.findIndex((s) => s.id === sessionId);
+  if (targetSessionIdx === -1) {
+    const rawTarget = matrix.find((s) => s.id === sessionId);
+    if (rawTarget) {
+      const targetIso = toIsoDateKey(rawTarget.date);
+      const targetStart = parseStartMinutes(rawTarget.time);
+      targetSessionIdx = ordered.findIndex(
+        (s) =>
+          toIsoDateKey(s.date) === targetIso &&
+          parseStartMinutes(s.time) === targetStart,
+      );
+    }
+  }
+  if (targetSessionIdx === -1) {
+    return { matrix: ordered, updatedFollowingCount: 0 };
+  }
+
+  const prevValue = ordered[targetSessionIdx].rooms[roomIdx];
+  ordered[targetSessionIdx].rooms[roomIdx] = newCode;
+
+  if (prevValue === newCode && !options?.forceResequence) {
+    return { matrix: ordered, updatedFollowingCount: 0 };
+  }
+
+  const activeProctors = [...proctors]
+    .filter((p) => p.status === 'Aktif')
+    .sort((a, b) => a.code - b.code);
+  const allSortedProctors = [...proctors].sort((a, b) => a.code - b.code);
+  const pool = activeProctors.length > 0 ? activeProctors : allSortedProctors;
+
+  if (pool.length === 0) {
+    return { matrix: ordered, updatedFollowingCount: 0 };
+  }
+
+  const getNextCursorAfterCode = (code: number): number => {
+    const exactIdx = pool.findIndex((p) => p.code === code);
+    if (exactIdx !== -1) {
+      return (exactIdx + 1) % pool.length;
+    }
+    const greaterIdx = pool.findIndex((p) => p.code > code);
+    return greaterIdx !== -1 ? greaterIdx : 0;
+  };
+
+  let cursor = 0;
+  if (newCode !== null) {
+    cursor = getNextCursorAfterCode(newCode);
+  } else {
+    let foundPrev: number | null = null;
+    for (let sIdx = targetSessionIdx; sIdx >= 0; sIdx--) {
+      const endR = sIdx === targetSessionIdx ? roomIdx - 1 : 9;
+      for (let rIdx = endR; rIdx >= 0; rIdx--) {
+        const val = ordered[sIdx].rooms[rIdx];
+        if (val !== null && val !== undefined) {
+          foundPrev = val;
+          break;
+        }
+      }
+      if (foundPrev !== null) break;
+    }
+    cursor = foundPrev !== null ? getNextCursorAfterCode(foundPrev) : 0;
+  }
+
+  let updatedFollowingCount = 0;
+
+  for (let sIdx = targetSessionIdx; sIdx < ordered.length; sIdx++) {
+    const sess = ordered[sIdx];
+    const startR = sIdx === targetSessionIdx ? roomIdx + 1 : 0;
+    const usedInRow = new Set<number>();
+    for (let r = 0; r < startR; r++) {
+      const v = sess.rooms[r];
+      if (v !== null && v !== undefined) {
+        usedInRow.add(v);
+      }
+    }
+
+    for (let rIdx = startR; rIdx < 10; rIdx++) {
+      const current = sess.rooms[rIdx];
+      if (current === null || current === undefined) continue;
+
+      let chosen: number | null = null;
+      for (let tries = 0; tries < pool.length; tries++) {
+        const candidate = pool[(cursor + tries) % pool.length].code;
+        if (!usedInRow.has(candidate)) {
+          chosen = candidate;
+          cursor = (cursor + tries + 1) % pool.length;
+          break;
+        }
+      }
+      if (chosen === null) {
+        chosen = pool[cursor % pool.length].code;
+        cursor = (cursor + 1) % pool.length;
+      }
+
+      if (chosen !== current) {
+        updatedFollowingCount++;
+      }
+      sess.rooms[rIdx] = chosen;
+      usedInRow.add(chosen);
+    }
+  }
+
+  return { matrix: ordered, updatedFollowingCount };
 }
 
 /**

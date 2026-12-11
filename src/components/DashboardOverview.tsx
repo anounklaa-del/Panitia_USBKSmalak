@@ -240,7 +240,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
   // Representative schedule rows per tier or Gabungan Semua Kelas from live schedules
   const tierSchedules = useMemo<Array<[string, string, string, string?]>>(() => {
     if (selectedScheduleTier === 'Gabungan') {
-      if (scheduleEntries && scheduleEntries.length > 0) {
+      if (scheduleEntries) {
         return buildCombinedScheduleRows(
           scheduleEntries.filter((e) => e.status === 'Aktif'),
           classList,

@@ -1,7 +1,7 @@
 import React from 'react';
 import {
+  BarChart3,
   Bell,
-  Box,
   Calendar,
   CalendarDays,
   ChevronDown,
@@ -10,6 +10,7 @@ import {
   FileCheck2,
   FileSpreadsheet,
   FolderArchive,
+  GraduationCap,
   Home,
   KeyRound,
   LayoutGrid,
@@ -48,19 +49,19 @@ export const WORKSPACE_META: Record<MainWorkspaceTab, WorkspaceRouteMeta> = {
     label: 'Manajemen Panitia',
     shortLabel: 'Panitia',
   },
+  teachers: {
+    id: 'teachers',
+    groupId: 'master',
+    groupLabel: 'Master Data',
+    label: 'Data Guru',
+    shortLabel: 'Data Guru',
+  },
   studio: {
     id: 'studio',
     groupId: 'perangkat',
     groupLabel: 'Perangkat Ujian',
     label: 'Kartu Peserta 2D',
     shortLabel: 'Kartu 2D',
-  },
-  mockup3d: {
-    id: 'mockup3d',
-    groupId: 'perangkat',
-    groupLabel: 'Perangkat Ujian',
-    label: 'Mockup Kartu 3D',
-    shortLabel: 'Mockup 3D',
   },
   students: {
     id: 'students',
@@ -125,6 +126,13 @@ export const WORKSPACE_META: Record<MainWorkspaceTab, WorkspaceRouteMeta> = {
     label: 'Kode Lonceng & Tata Tertib',
     shortLabel: 'Lonceng & Tatib',
   },
+  report: {
+    id: 'report',
+    groupId: 'produksi',
+    groupLabel: 'Produksi & Ekspor',
+    label: 'Laporan Kegiatan PAS',
+    shortLabel: 'Laporan',
+  },
   export: {
     id: 'export',
     groupId: 'produksi',
@@ -171,6 +179,7 @@ interface AppSidebarProps {
   onCloseMobile: () => void;
   counts: {
     committeeMembers: number;
+    teachers: number;
     totalStudents: number;
     scheduleSessions: number;
     proctors: number;
@@ -219,6 +228,12 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       count: counts.committeeMembers,
     },
     {
+      id: 'teachers',
+      label: 'Data Guru',
+      icon: <GraduationCap className="w-4 h-4 shrink-0" />,
+      count: counts.teachers,
+    },
+    {
       id: 'students',
       label: 'Data Peserta Ujian',
       icon: <UserCheck className="w-4 h-4 shrink-0" />,
@@ -249,11 +264,6 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       count: counts.filteredStudents,
     },
     {
-      id: 'mockup3d',
-      label: 'Mockup Kartu 3D',
-      icon: <Box className="w-4 h-4 shrink-0" />,
-    },
-    {
       id: 'sticker',
       label: 'Stiker Meja',
       icon: <Tag className="w-4 h-4 shrink-0" />,
@@ -282,6 +292,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
       label: 'Kode Lonceng & Tatib',
       icon: <Bell className="w-4 h-4 shrink-0" />,
       count: 3,
+    },
+    {
+      id: 'report',
+      label: 'Laporan Kegiatan',
+      icon: <BarChart3 className="w-4 h-4 shrink-0" />,
     },
     {
       id: 'export',

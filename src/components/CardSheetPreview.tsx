@@ -15,7 +15,7 @@ import { SheetPagesBlock } from './PrintSheetRenderer';
 interface CardSheetPreviewProps {
   students: StudentRecord[];
   config: PrepressConfig;
-  selectedStudent: StudentRecord;
+  selectedStudent?: StudentRecord;
   deskLookup?: Record<string, string>;
   schedulesMap?: Record<string, ScheduleRow[]>;
   academicYear?: string;
@@ -179,7 +179,9 @@ export const CardSheetPreview: React.FC<CardSheetPreviewProps> = ({
           </span>
         </div>
         <span className="font-mono text-[#1F3864] font-semibold whitespace-nowrap">
-          Aktif 3D: #{selectedStudent.no} {selectedStudent.nama} ({selectedStudent.kelas})
+          {selectedStudent
+            ? `Aktif 3D: #${selectedStudent.no} ${selectedStudent.nama} (${selectedStudent.kelas})`
+            : 'Belum ada peserta aktif'}
         </span>
       </div>
 
@@ -193,35 +195,35 @@ export const CardSheetPreview: React.FC<CardSheetPreviewProps> = ({
             <p className="text-sm text-[#55637A] mt-1">
               Sesuaikan pilihan kelas atau rentang nomor peserta melalui tombol Pengaturan.
             </p>
-            <button
-              type="button"
-              onClick={() => onConfigChange({ selectedClass: '', noFrom: '', noTo: '' })}
-              className="mt-4 px-4 py-2 bg-[#1F3864] text-white text-xs font-semibold rounded"
+              <button
+                type="button"
+                onClick={() => onConfigChange({ selectedClass: '', selectedRoom: '', noFrom: '', noTo: '' })}
+                className="mt-4 px-4 py-2 bg-[#1F3864] text-white text-xs font-semibold rounded"
+              >
+                Reset Filter Kartu
+              </button>
+            </div>
+          ) : (
+            <div
+              style={{
+                zoom: config.zoomPct / 100,
+                transformOrigin: 'top center',
+                filter: proofFilter,
+              }}
             >
-              Tampilkan Semua 619 Siswa
-            </button>
-          </div>
-        ) : (
-          <div
-            style={{
-              zoom: config.zoomPct / 100,
-              transformOrigin: 'top center',
-              filter: proofFilter,
-            }}
-          >
-            <SheetPagesBlock
-              students={students}
-              config={config}
-              geo={geo}
-              sheetIndices={[safeSheetIdx]}
-              deskLookup={deskLookup}
-              schedulesMap={schedulesMap}
-              selectedStudentNo={selectedStudent.no}
-              academicYear={academicYear}
-              onSelectStudent={onSelectStudent}
-            />
-          </div>
-        )}
+              <SheetPagesBlock
+                students={students}
+                config={config}
+                geo={geo}
+                sheetIndices={[safeSheetIdx]}
+                deskLookup={deskLookup}
+                schedulesMap={schedulesMap}
+                selectedStudentNo={selectedStudent?.no}
+                academicYear={academicYear}
+                onSelectStudent={onSelectStudent}
+              />
+            </div>
+          )}
       </div>
     </div>
   );

@@ -580,7 +580,11 @@ export function loadScheduleEntries(): ExamScheduleEntry[] {
     const raw = localStorage.getItem(SCHEDULE_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
+      if (Array.isArray(parsed)) {
+        if (parsed.length === 0) {
+          syncLiveSchedulesCache([]);
+          return [];
+        }
         const { entries: migrated, changed } = migrateLegacyScheduleEntries(
           parsed as ExamScheduleEntry[],
         );

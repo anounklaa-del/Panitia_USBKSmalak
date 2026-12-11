@@ -16,6 +16,7 @@ export type QrPayloadFormat = 'full_no' | 'short_no' | 'json';
 export type MainWorkspaceTab =
   | 'dashboard'
   | 'committee'
+  | 'teachers'
   | 'schedule'
   | 'proctor'
   | 'studio'
@@ -25,8 +26,8 @@ export type MainWorkspaceTab =
   | 'participant_list'
   | 'berita_acara'
   | 'rules_bell'
+  | 'report'
   | 'students'
-  | 'mockup3d'
   | 'export'
   | 'docs'
   | 'settings'

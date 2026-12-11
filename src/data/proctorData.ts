@@ -10,6 +10,8 @@ export interface ProctorRecord {
   status: ProctorStatus;
   avatarVariant: AvatarVariant;
   notes?: string;
+  teacherId?: string;
+  mataPelajaran?: string;
 }
 
 export interface ProctorMatrixSession {

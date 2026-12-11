@@ -135,6 +135,7 @@ service cloud.firestore {
       return id in [
         'students',
         'committee',
+        'teachers',
         'schedules',
         'proctors',
         'proctor_matrix',
